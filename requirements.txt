@@ -1,0 +1,9 @@
+pyspark>=3.5
+numpy
+pandas
+pyarrow
+scikit-learn
+matplotlib
+streamlit
+# optional, only for the Kafka version of the streaming demo
+kafka-python
