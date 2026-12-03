@@ -1,0 +1,46 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# --- Virtual environments / secrets ---
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# --- Data (raw trace and processed parquet are large; keep folder placeholders) ---
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# --- Pipeline outputs ---
+# runs/<run>/ (json, csv, figures, README) IS tracked: it is the record of every result.
+# Large per-run files live in data/processed/<run>/ (ignored above).
+# Old single-run output folders, no longer written by the pipeline:
+models/
+results/
+figures/
+# results_synthetic_example/ and figures_example/ are kept on purpose as samples
+
+# --- Spark / streaming runtime ---
+checkpoints/
+stream_in/
+spark-warehouse/
+metastore_db/
+derby.log
+*.crc
+_SUCCESS
+
+# --- Logs ---
+*.log
+
+# --- OS / editors ---
+.DS_Store
+.vscode/
+.idea/
+*.swp

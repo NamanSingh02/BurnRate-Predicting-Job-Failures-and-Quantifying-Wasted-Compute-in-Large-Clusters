@@ -1,28 +1,37 @@
 """BurnRate dashboard. Run from the repo root after run_all.sh:   streamlit run src/dashboard.py
 
-Reads only files the pipeline already wrote (results/, figures/, data/processed/). No Spark needed.
+Reads only files the pipeline already wrote: runs/<run>/ (small, in git) and
+data/processed/<run>/ (large, local only). No Spark needed. Pick the run in the sidebar.
 """
-import json, os
+import json, os, sys
 import numpy as np
 import pandas as pd
 import streamlit as st
+sys.path.insert(0, os.path.dirname(__file__))
+from common import RUNS_DIR, list_runs, run_paths
 
 st.set_page_config(page_title="BurnRate", layout="wide")
-R, F, P = "results", "figures", "data/processed"
 
 
 @st.cache_data
-def load():
-    m = json.load(open(f"{R}/metrics.json"))
-    preds = pd.read_parquet(f"{P}/test_preds")
-    tasks = pd.read_parquet(f"{P}/tasks", columns=["label", "fail_kind", "priority", "sched_class"])
-    return m, preds, tasks
+def load(run):
+    P = run_paths(run)
+    m = json.load(open(P["metrics"]))
+    ds = json.load(open(P["data_summary"])) if os.path.exists(P["data_summary"]) else {}
+    cfg = json.load(open(P["config"]))
+    preds = pd.read_parquet(P["preds"]) if os.path.exists(P["preds"]) else None
+    return m, ds, cfg, preds
 
 
-if not os.path.exists(f"{R}/metrics.json"):
-    st.error("No results yet. Run ./run_all.sh first, then reload this page.")
+runs = [r for r in list_runs() if os.path.exists(run_paths(r)["metrics"])]
+if not runs:
+    st.error("No finished runs yet. Run ./run_all.sh first, then reload this page.")
     st.stop()
-m, preds, tasks = load()
+with st.sidebar:
+    run = st.selectbox("Run", runs, help="Each pipeline run is saved in runs/<run>/. Newest first.")
+P = run_paths(run)
+R, F = P["dir"], P["figures"]
+m, ds, cfg, preds = load(run)
 
 st.title("BurnRate")
 st.caption("Predicting failed and evicted cluster tasks at submit time, and pricing the wasted compute")
@@ -34,7 +43,17 @@ with st.sidebar:
     recovery = st.slider("Share of doomed compute saved when flagged", 0.0, 1.0, 0.5, 0.05)
     overhead = st.slider("Overhead per flagged task (share of its compute)", 0.0, 0.5, 0.05, 0.01)
     st.caption("These are scenario assumptions, not measurements. State them when presenting.")
+    idx = os.path.join(RUNS_DIR, "index.csv")
+    if os.path.exists(idx):
+        with st.expander("All runs (runs/index.csv)"):
+            st.dataframe(pd.read_csv(idx), hide_index=True)
 
+st.caption(f"Run `{run}` · {cfg.get('n_files')} input file(s) · commit {(cfg.get('git_commit') or '?')[:8]}"
+           + (" (uncommitted changes)" if cfg.get("git_dirty") else ""))
+if preds is None:
+    st.warning(f"Large files for this run are not on this machine ({P['proc']}). "
+               "Showing saved summaries only; the cost what-if needs them.")
+    st.stop()
 d = preds.copy()
 d["usd"] = d.cpu_req * cores * d.runtime_sec / 3600 * price
 bad = d.label == 1
@@ -43,8 +62,8 @@ tab1, tab2, tab3, tab4 = st.tabs(["Overview", "Model", "Cost what-if", "Live str
 
 with tab1:
     c = st.columns(4)
-    c[0].metric("Tasks analysed", f"{len(tasks):,}")
-    c[1].metric("Failure or eviction rate", f"{tasks.label.mean():.1%}")
+    c[0].metric("Tasks analysed", f"{ds.get('tasks', 0):,}")
+    c[1].metric("Failure or eviction rate", f"{ds.get('label_rate', 0):.1%}")
     c[2].metric("Compute wasted (test window)", f"${d.loc[bad, 'usd'].sum():,.0f}")
     c[3].metric("Share of compute wasted", f"{d.loc[bad, 'usd'].sum() / d.usd.sum():.1%}")
     a, b = st.columns(2)
@@ -92,7 +111,8 @@ with tab3:
 
 with tab4:
     st.write("Start the stream in two terminals, then watch batches arrive here:")
-    st.code("python stream/stream_score.py          # terminal 1\npython stream/replay.py                # terminal 2",
+    st.code(f"python stream/stream_score.py --run {run}   # terminal 1\n"
+            f"python stream/replay.py --run {run} --events \"{cfg.get('events')}\"   # terminal 2",
             language="bash")
 
     @st.fragment(run_every=2)

@@ -1,28 +1,34 @@
-"""Slide-ready figures (dark theme) from results/ and data/processed/. Run after cost.py."""
-import json, os
+"""Slide-ready figures (dark theme) for one run. Run after cost.py:  python src/make_figures.py --run <run>"""
+import argparse, json, os
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 from sklearn.metrics import precision_recall_curve, roc_curve
+from common import record_step, run_paths
 
 BG, FG, GRID = "#0f172a", "#e2e8f0", "#334155"
 C = {"blue": "#38bdf8", "red": "#f87171", "green": "#4ade80", "amber": "#fbbf24", "violet": "#a78bfa"}
 plt.rcParams.update({"figure.facecolor": BG, "axes.facecolor": BG, "savefig.facecolor": BG,
                      "text.color": FG, "axes.labelcolor": FG, "xtick.color": FG, "ytick.color": FG,
                      "axes.edgecolor": GRID, "axes.grid": True, "grid.color": GRID, "font.size": 12})
-os.makedirs("figures", exist_ok=True)
+ap = argparse.ArgumentParser()
+ap.add_argument("--run", required=True)
+A = ap.parse_args()
+P = run_paths(A.run)
+record_step(A.run, "make_figures", A)
+os.makedirs(P["figures"], exist_ok=True)
 
 
 def save(name):
-    plt.tight_layout(); plt.savefig(f"figures/{name}.png", dpi=170); plt.close()
+    plt.tight_layout(); plt.savefig(os.path.join(P["figures"], f"{name}.png"), dpi=170); plt.close()
 
 
-tasks = pd.read_parquet("data/processed/tasks")
-preds = pd.read_parquet("data/processed/test_preds")
-metrics = json.load(open("results/metrics.json"))
-curve = pd.read_csv("results/cost_curve.csv")
-summ = json.load(open("results/cost_summary.json"))
+tasks = pd.read_parquet(P["tasks"])
+preds = pd.read_parquet(P["preds"])
+metrics = json.load(open(P["metrics"]))
+curve = pd.read_csv(P["cost_curve"])
+summ = json.load(open(P["cost_summary"]))
 
 # 1. failure rate by priority and by scheduling class
 fig, ax = plt.subplots(1, 2, figsize=(11, 4.2))
@@ -83,4 +89,4 @@ fig, ax = plt.subplots(figsize=(6, 4.2))
 ax.bar(k.index, k.values, color=[C["red"], C["amber"]][:len(k)])
 ax.set_title(f"Wasted compute by cause ({summ['wasted_share_of_compute']:.0%} of all compute)"); ax.set_ylabel("USD in test window")
 save("06_waste_by_cause")
-print("wrote", sorted(os.listdir("figures")))
+print("wrote", sorted(os.listdir(P["figures"])))

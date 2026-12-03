@@ -9,10 +9,13 @@ ASSUMPTIONS (state them on the slide, they are not facts from the trace):
 import argparse, json
 import numpy as np
 import pandas as pd
+from common import record_step, run_paths, write_json
 
 
 def main(a):
-    d = pd.read_parquet(a.preds)
+    P = run_paths(a.run)
+    record_step(a.run, "cost", a)
+    d = pd.read_parquet(P["preds"])
     d["core_hours"] = d.cpu_req * a.cores_per_unit * d.runtime_sec / 3600.0
     d["usd"] = d.core_hours * a.price
     bad = d.label == 1
@@ -32,7 +35,7 @@ def main(a):
                      "overhead_usd": overhead, "net_usd": avoided - overhead})
     c = pd.DataFrame(rows)
     best = c.loc[c.net_usd.idxmax()]
-    c.to_csv(a.curve, index=False)
+    c.to_csv(P["cost_curve"], index=False)
 
     summary = {
         "assumptions": {"cores_per_unit": a.cores_per_unit, "price_per_core_hour": a.price,
@@ -47,17 +50,13 @@ def main(a):
         "precision_at_best": float(best.precision), "recall_at_best": float(best.recall),
         "flagged_share_at_best": float(best.flagged / len(d)),
     }
-    json.dump(summary, open(a.summary, "w"), indent=2)
-    json.dump({"threshold": float(best.threshold)}, open(a.threshold, "w"))
+    write_json(summary, P["cost_summary"])
     print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--preds", default="data/processed/test_preds")
-    ap.add_argument("--curve", default="results/cost_curve.csv")
-    ap.add_argument("--summary", default="results/cost_summary.json")
-    ap.add_argument("--threshold", default="results/best_threshold.json")
+    ap.add_argument("--run", required=True)
     ap.add_argument("--cores_per_unit", type=float, default=32.0)
     ap.add_argument("--price", type=float, default=0.04)
     ap.add_argument("--recovery", type=float, default=0.5)

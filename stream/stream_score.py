@@ -1,6 +1,7 @@
 """Spark Structured Streaming: score every task at submit time and flag risky ones.
 
-  python stream/stream_score.py                       # watches stream_in/ (file source)
+  python stream/stream_score.py                       # newest run, watches stream_in/ (file source)
+  python stream/stream_score.py --run <run>           # a specific run from runs/
   python stream/stream_score.py --kafka localhost:9092
   (Kafka needs: --packages org.apache.spark:spark-sql-kafka-0-10_2.12:<your spark version>)
 """
@@ -10,15 +11,18 @@ import pandas as pd
 from pyspark.ml import PipelineModel
 from pyspark.ml.functions import vector_to_array
 from pyspark.sql import functions as F
-from common import EVENT_DDL, EVENT_SCHEMA, get_spark
+from common import EVENT_DDL, EVENT_SCHEMA, get_spark, latest_run, run_paths
 from features import add_submit_features
 
 
 def main(a):
+    run = a.run or latest_run()
+    P = run_paths(run)
+    print(f"scoring with run {run}")
     spark = get_spark("burnrate-stream", "2g", 4)
-    model = PipelineModel.load(a.model)
-    rates = spark.read.parquet(a.rates)
-    thr = json.load(open(a.threshold))["threshold"] if os.path.exists(a.threshold) else 0.5
+    model = PipelineModel.load(P["model"])
+    rates = spark.read.parquet(P["rates"])
+    thr = json.load(open(P["cost_summary"]))["best_threshold"] if os.path.exists(P["cost_summary"]) else 0.5
     glob = rates.agg(F.avg("user_fail_rate")).first()[0]
 
     if a.kafka:
@@ -35,8 +39,8 @@ def main(a):
               .withColumn("risk", vector_to_array("probability")[1])
               .withColumn("flag", F.col("risk") >= thr))
 
-    os.makedirs("results", exist_ok=True)
-    log = "results/stream_log.csv"
+    log = os.path.join(P["dir"], "stream_log.csv")
+    top_csv = os.path.join(P["dir"], "stream_top.csv")
     if os.path.exists(log):
         os.remove(log)
 
@@ -49,10 +53,11 @@ def main(a):
         pd.DataFrame([row]).to_csv(log, mode="a", header=not os.path.exists(log), index=False)
         print(f"\n=== batch {bid}: {row['tasks']} tasks, {row['flagged']} flagged ({row['flag_pct']}%) at threshold {thr:.2f}")
         top = pdf.sort_values("risk", ascending=False).head(10)
-        top.round(3).to_csv("results/stream_top.csv", index=False)
+        top.round(3).to_csv(top_csv, index=False)
         print(top.head(5).to_string(index=False))
 
-    q = (scored.writeStream.foreachBatch(handle).option("checkpointLocation", a.checkpoint)
+    q = (scored.writeStream.foreachBatch(handle)
+         .option("checkpointLocation", os.path.join(a.checkpoint, run))
          .trigger(processingTime="2 seconds").start())
     if a.seconds > 0:
         q.awaitTermination(a.seconds); q.stop()
@@ -63,10 +68,8 @@ def main(a):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", default="stream_in")
-    ap.add_argument("--model", default="models/gbt")
-    ap.add_argument("--rates", default="models/user_rates")
-    ap.add_argument("--threshold", default="results/best_threshold.json")
-    ap.add_argument("--checkpoint", default="checkpoints/stream")
+    ap.add_argument("--run", default=None, help="run folder name in runs/ (default: newest)")
+    ap.add_argument("--checkpoint", default="checkpoints")
     ap.add_argument("--kafka", default=None)
     ap.add_argument("--topic", default="task_submits")
     ap.add_argument("--seconds", type=int, default=0, help="stop after N seconds (0 = run until Ctrl-C)")

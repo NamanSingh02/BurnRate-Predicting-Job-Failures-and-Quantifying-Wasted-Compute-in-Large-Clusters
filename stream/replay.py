@@ -3,15 +3,19 @@
   file mode  : drops small CSV files into stream_in/ (no extra infrastructure)
   kafka mode : sends one CSV line per event to a Kafka topic (pip install kafka-python)
 """
-import argparse, glob, json, os, time
+import argparse, glob, json, os, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import pandas as pd
+from common import latest_run, run_paths
 
 COLS = ["time", "missing_info", "job_id", "task_index", "machine_id", "event_type", "user",
         "sched_class", "priority", "cpu_req", "ram_req", "disk_req", "diff_machine"]
 
 
 def main(a):
-    cut = json.load(open("results/metrics.json"))["split_time_us"]
+    run = a.run or latest_run()
+    cut = json.load(open(run_paths(run)["metrics"]))["split_time_us"]
+    print(f"replaying test-window submits of run {run}")
     parts = sorted(glob.glob(a.events))[: a.max_files]
     df = pd.concat([pd.read_csv(p, header=None, names=COLS, usecols=range(13)) for p in parts])
     df = df[(df.event_type == 0) & (df.time > cut)].sort_values("time").head(a.limit)
@@ -38,6 +42,7 @@ def main(a):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--run", default=None, help="run folder name in runs/ (default: newest)")
     ap.add_argument("--events", default="data/raw/*.csv")
     ap.add_argument("--out", default="stream_in")
     ap.add_argument("--limit", type=int, default=3000)
