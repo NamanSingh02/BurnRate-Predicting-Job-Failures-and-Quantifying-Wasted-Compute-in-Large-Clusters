@@ -1,0 +1,44 @@
+{
+  "label_definition": "EVICT/FAIL",
+  "include_kill": false,
+  "events_total": 1827856,
+  "events_by_type": {
+    "5": 122562,
+    "1": 639729,
+    "3": 13267,
+    "4": 230982,
+    "2": 145550,
+    "0": 675721,
+    "8": 43,
+    "7": 2
+  },
+  "events_time0": 277321,
+  "events_after_end": 0,
+  "window_hours": 13.919977535833333,
+  "tasks_time0_excluded": 144339,
+  "tasks_with_submit_in_window": 319665,
+  "tasks_no_label_still_running": 25629,
+  "tasks_no_label_ended_kill_or_lost": 48208,
+  "tasks_no_label_pending": 7968,
+  "tasks": 237860,
+  "label_counts": {
+    "EVICT": 16397,
+    "BOTH": 1387,
+    "FINISH": 213522,
+    "FAIL": 6554
+  },
+  "label_rate": 0.1023206928445304,
+  "attempts": 279407,
+  "tasks_with_multiple_attempts": 26798,
+  "runtime_hours_all_attempts": 154831.93112372246,
+  "wasted_runtime_hours_all_attempts": 55101.446404506074,
+  "wasted_runtime_hours_final_attempt_only": 20548.12745967889,
+  "crashloop_rule": {
+    "min_fails_per_task": 1.0,
+    "min_fails": 3
+  },
+  "crashloop_jobs": 32,
+  "crashloop_tasks": 3932,
+  "crashloop_share_of_fail_events": 0.5239229494614748,
+  "build_seconds": 30.4
+}

@@ -1,0 +1,61 @@
+{
+  "run": "2026-12-03_0004_after_issue4b_exclude_crashloop",
+  "name": "after_issue4b_exclude_crashloop",
+  "created": "2026-12-03T00:04:45",
+  "command": "RUN=after_issue4b_exclude_crashloop EVENTS=\"data/raw/real/task_events/*.csv.gz\" ./run_all.sh",
+  "events": "data/raw/real/task_events/*.csv.gz",
+  "n_files": 10,
+  "files": [
+    "data/raw/real/task_events/part-00000-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00001-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00002-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00003-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00004-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00005-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00006-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00007-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00008-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00009-of-00500.csv.gz"
+  ],
+  "git_commit": "08f4c99252918517415eada67430b0f6a8d53c9f",
+  "git_dirty": true,
+  "git_changed_files": [
+    "M src/build_tasks.py",
+    " M src/runlog.py",
+    " M src/train.py"
+  ],
+  "python": "3.12.16",
+  "pyspark": "4.3.0",
+  "platform": "macOS-26.6.2-arm64-arm-64bit",
+  "java_home": "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home",
+  "steps": {
+    "build_tasks": {
+      "run": "2026-12-03_0004_after_issue4b_exclude_crashloop",
+      "events": "data/raw/real/task_events/*.csv.gz",
+      "include_kill": false,
+      "crashloop_fails_per_task": 1.0,
+      "crashloop_min_fails": 3,
+      "mem": "4g"
+    },
+    "train": {
+      "run": "2026-12-03_0004_after_issue4b_exclude_crashloop",
+      "train_frac": 0.7,
+      "smooth": 20.0,
+      "iters": 60,
+      "depth": 5,
+      "exclude_crashloop": true,
+      "partitions": 8,
+      "mem": "4g"
+    },
+    "cost": {
+      "run": "2026-12-03_0004_after_issue4b_exclude_crashloop",
+      "cores_per_unit": 32.0,
+      "price": 0.04,
+      "recovery": 0.5,
+      "fa_cost": 0.05
+    },
+    "make_figures": {
+      "run": "2026-12-03_0004_after_issue4b_exclude_crashloop"
+    }
+  }
+}

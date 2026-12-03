@@ -3,7 +3,9 @@
 Baselines (no model, one number per task, learned from the training period only):
   baseline_user_rate : the user's smoothed failure rate
   baseline_priority  : the smoothed failure rate of the task's priority level ("just read priority")
-Every model is scored on the whole test set, per fail kind (that kind vs FINISH), and per priority band.
+Every model is scored on the whole test set, per fail kind (that kind vs FINISH), per priority band,
+and on test subsets (e.g. without crash-looping jobs). --exclude_crashloop drops crash-looping jobs
+from both train and test.
 """
 import argparse, json
 from pyspark.ml import Pipeline
@@ -22,8 +24,12 @@ def main(a):
     spark = get_spark("burnrate-train", a.mem)
     t = spark.read.parquet(P["tasks"]).cache()
 
-    # Time split: train on the earlier 70 percent, test on the later 30 percent.
+    # Time split: train on the earlier 70 percent, test on the later 30 percent. The split time is
+    # computed on ALL tasks, before any exclusion, so runs with and without exclusions share one
+    # test window (otherwise removing train tasks moves the cut and shuffles tasks between sets).
     cut = t.approxQuantile("submit_time", [a.train_frac], 0.001)[0]
+    if a.exclude_crashloop:
+        t = t.filter(F.col("crashloop_job") == 0)
     train = t.filter(F.col("submit_time") <= cut)
     test = t.filter(F.col("submit_time") > cut)
     glob = train.agg(F.avg("label")).first()[0]
@@ -74,10 +80,12 @@ def main(a):
 
     p.select("task_id", "job_id", "user", "submit_time", "label", "fail_kind", "priority", "priority_band",
              "sched_class", "cpu_req", "ram_req", "runtime_sec", "wasted_runtime_sec", "n_attempts",
-             "n_evicts", "n_fails", "n_kills", "user_fail_rate", "prio_fail_rate", "lr_prob", "prob"
+             "n_evicts", "n_fails", "n_kills", "crashloop_job",
+             "user_fail_rate", "prio_fail_rate", "lr_prob", "prob"
              ).write.mode("overwrite").parquet(P["preds"])
     # All metrics are computed from the saved predictions, so later analysis reads the same numbers.
     preds = spark.read.parquet(P["preds"]).cache()
+    metrics["excluded_crashloop"] = a.exclude_crashloop
     metrics.update(evaluate(preds))
     gbt_model.write().overwrite().save(P["model"])
     rates.write.mode("overwrite").parquet(P["rates"])
@@ -89,6 +97,7 @@ def main(a):
     print_table("all test tasks", {"all": {k: metrics[k] for k in MODELS}})
     print_table("by fail kind (that kind vs FINISH)", metrics["by_fail_kind"])
     print_table("by priority band", metrics["by_priority_band"])
+    print_table("test subsets", metrics["subsets"])
     print("feature importance:", [(k, round(v, 3)) for k, v in fi])
 
 
@@ -107,6 +116,10 @@ def evaluate(preds):
     out["by_priority_band"] = {
         b: {m: ranking_metrics(preds.filter(F.col("priority_band") == b), c) for m, c in MODELS.items()}
         for b in sorted(bands)}
+    # Test subsets: same models, fewer tasks.
+    subsets = {"no_crashloop": F.col("crashloop_job") == 0}
+    out["subsets"] = {name: {m: ranking_metrics(preds.filter(cond), c) for m, c in MODELS.items()}
+                      for name, cond in subsets.items()}
     return out
 
 
@@ -131,6 +144,8 @@ if __name__ == "__main__":
     ap.add_argument("--smooth", type=float, default=20.0)
     ap.add_argument("--iters", type=int, default=60)
     ap.add_argument("--depth", type=int, default=5)
+    ap.add_argument("--exclude_crashloop", action="store_true",
+                    help="drop crash-looping jobs (crashloop_job = 1) from train and test")
     ap.add_argument("--partitions", type=int, default=8, help="fixed partition count for training rows")
     ap.add_argument("--mem", default="4g")
     main(ap.parse_args())

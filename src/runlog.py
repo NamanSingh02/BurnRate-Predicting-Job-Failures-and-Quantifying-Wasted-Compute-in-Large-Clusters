@@ -69,6 +69,7 @@ def finish(a):
     row = {"run": a.run, "name": cfg.get("name"), "date": cfg.get("created"),
            "git_commit": (cfg.get("git_commit") or "")[:8], "git_dirty": cfg.get("git_dirty"),
            "n_files": cfg.get("n_files"), "label_definition": ds.get("label_definition", "EVICT/FAIL"),
+           "excluded_crashloop": m.get("excluded_crashloop", False),
            "n_tasks": ds.get("tasks"), "label_rate": ds.get("label_rate")}
     for k in MODEL_KEYS:
         if k in m:

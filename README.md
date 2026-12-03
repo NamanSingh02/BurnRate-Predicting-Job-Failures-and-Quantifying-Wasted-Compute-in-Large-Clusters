@@ -264,6 +264,7 @@ RUN=my_first_try EVENTS="data/raw/real/task_events/*.csv.gz" ./run_all.sh
 NOTE="why I ran this" RUN=... EVENTS=... ./run_all.sh          # adds a note to the run's README
 COST_ARGS="--recovery 0.75" RUN=... EVENTS=... ./run_all.sh   # change a cost assumption
 BUILD_ARGS="--include_kill" RUN=... EVENTS=... ./run_all.sh   # also count KILL as "bad"
+TRAIN_ARGS="--exclude_crashloop" RUN=... EVENTS=... ./run_all.sh   # leave out crash-looping jobs
 ```
 
 **Synthetic test mode.** Running `./run_all.sh` with no `EVENTS` generates fake data and runs on it. It
@@ -375,6 +376,11 @@ beats both baselines. On AUC-ROC it doesn't.
 - **Low-priority ("free") tasks:** 28% are bad and the models do well (GBT AUC-PR 0.738).
   **Middle-priority tasks:** only 2.6% are bad and every model is near random. Production: only 529 test
   tasks, too few to judge.
+- **GBT's lead is fragile.** Removing about 3,900 bad tasks from training (the crash-looping jobs,
+  `runs/2026-12-03_0004_after_issue4b_exclude_crashloop`) drops GBT's AUC-PR from 0.548 to 0.349, below the
+  user-rate baseline (0.483). The baseline and logistic regression barely move. A quick check that removed
+  3,900 *random* bad tasks instead gave the same drop, so the cause is GBT's instability, not the crash-loop
+  jobs themselves. Don't claim "GBT beats the baseline" without the stability check planned for the analysis.
 - GBT results used to shift by about 0.02 between runs just because of row order. Since issue 3, training
   rows are put in a fixed order, so the same data always gives the same model.
 
@@ -393,9 +399,9 @@ beats both baselines. On AUC-ROC it doesn't.
 | 4 | Every run saved in its own folder, with a run index and dashboard picker | ✅ done |
 | 1 | Count waste across all attempts (retries), exclude tasks that existed before the trace began | ✅ done |
 | 2 | Option to count KILL as "bad" (`--include_kill`), to report results both ways | ✅ done |
-| 3 | Split results by fail kind (EVICT / FAIL / BOTH) and priority band; "priority only" baseline | ✅ done, waiting for review |
-| 4b | Flag "crash-looping" jobs and report results with and without them | ⏳ next |
-| 5 | Report results on brand-new jobs only (jobs never seen in training) | ⏳ |
+| 3 | Split results by fail kind (EVICT / FAIL / BOTH) and priority band; "priority only" baseline | ✅ done |
+| 4b | Flag "crash-looping" jobs and report results with and without them | ✅ done, waiting for review |
+| 5 | Report results on brand-new jobs only (jobs never seen in training) | ⏳ next |
 | 6 | More metrics: precision at top 5% / 10%, Brier score, calibration table and chart | ⏳ |
 | 7 | Clearer cost model and a sensitivity table (recovery × overhead) | ⏳ |
 | 8 | Use *actual* CPU usage (task_usage table) instead of *requested* CPU | ⏳ |

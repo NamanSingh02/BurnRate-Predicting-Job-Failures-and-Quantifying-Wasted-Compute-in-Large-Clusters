@@ -13,6 +13,11 @@ bad (label and wasted runtime) so results can be reported both ways.
 Tasks with neither (still running or still pending at the end of the window, or ending in
 KILL/LOST without any EVICT/FAIL) have no usable label and are dropped; data_summary.json counts them.
 
+crashloop_job = 1 for jobs whose tasks fail over and over: on average at least
+--crashloop_fails_per_task FAIL events per task, and at least --crashloop_min_fails in total.
+It is computed from outcomes, so it is never a model feature; train.py uses it only to report
+results with and without these jobs.
+
 Features come from the task's FIRST submit only, so nothing after submission leaks in.
 Tasks that already existed when the trace began (any event at time 0) have no real submit time;
 they are excluded and counted.
@@ -126,6 +131,12 @@ def main(a):
          # Kept for cost.py: runtime_sec = compute used across all attempts.
          .withColumn("runtime_sec", F.col("total_runtime_sec")))
 
+    # Crash-looping jobs (an evaluation filter, not a feature: it uses outcomes).
+    jobs = t.groupBy("job_id").agg(F.count("*").alias("job_tasks"), F.sum("n_fails").alias("job_fails"))
+    jobs = jobs.withColumn("crashloop_job", ((F.col("job_fails") >= a.crashloop_min_fails) &
+                                             (F.col("job_fails") / F.col("job_tasks") >= a.crashloop_fails_per_task)).cast("int"))
+    t = t.join(jobs.select("job_id", "crashloop_job"), "job_id", "left")
+
     t.write.mode("overwrite").parquet(p["tasks"])
     t = spark.read.parquet(p["tasks"])
     n = t.count()
@@ -136,7 +147,11 @@ def main(a):
               # what the old code counted: only the final attempt, and only if it ended in EVICT/FAIL
               F.sum(F.when(F.col("last_attempt_end_type").isin(bad_types),
                            F.col("last_attempt_runtime_sec"))).alias("final_bad_rt"),
-              F.sum((F.col("n_attempts") > 1).cast("int")).alias("multi")).first()
+              F.sum((F.col("n_attempts") > 1).cast("int")).alias("multi"),
+              F.sum("crashloop_job").alias("cl_tasks"),
+              F.countDistinct(F.when(F.col("crashloop_job") == 1, F.col("job_id"))).alias("cl_jobs"),
+              F.sum(F.when(F.col("crashloop_job") == 1, F.col("n_fails"))).alias("cl_fails"),
+              F.sum("n_fails").alias("fails")).first()
 
     summary = {"label_definition": "EVICT/FAIL/KILL" if a.include_kill else "EVICT/FAIL",
                "include_kill": a.include_kill,
@@ -149,13 +164,17 @@ def main(a):
                "attempts": s.attempts, "tasks_with_multiple_attempts": s.multi,
                "runtime_hours_all_attempts": s.rt / 3600, "wasted_runtime_hours_all_attempts": s.wrt / 3600,
                "wasted_runtime_hours_final_attempt_only": (s.final_bad_rt or 0) / 3600,
+               "crashloop_rule": {"min_fails_per_task": a.crashloop_fails_per_task, "min_fails": a.crashloop_min_fails},
+               "crashloop_jobs": s.cl_jobs, "crashloop_tasks": s.cl_tasks,
+               "crashloop_share_of_fail_events": (s.cl_fails or 0) / s.fails if s.fails else None,
                "build_seconds": round(time.time() - t0, 1)}
     write_json(summary, p["data_summary"])
     print(f"tasks: {n:,}  failure/eviction rate: {pos / n:.2%}  labels: {kinds}")
     print(f"events: {ev_stats.events_total:,}  window: {summary['window_hours']:.1f} h  "
           f"build: {summary['build_seconds']} s")
     print({k: summary[k] for k in ["tasks_time0_excluded", "tasks_with_submit_in_window", *drop_counts,
-                                   "attempts", "tasks_with_multiple_attempts",
+                                   "attempts", "tasks_with_multiple_attempts", "crashloop_jobs", "crashloop_tasks",
+                                   "crashloop_share_of_fail_events",
                                    "wasted_runtime_hours_all_attempts", "wasted_runtime_hours_final_attempt_only"]})
 
 
@@ -165,5 +184,7 @@ if __name__ == "__main__":
     ap.add_argument("--events", default="data/raw/*.csv")
     ap.add_argument("--include_kill", action="store_true",
                     help="count KILL as bad (label 1, and its runtime as waste)")
+    ap.add_argument("--crashloop_fails_per_task", type=float, default=1.0)
+    ap.add_argument("--crashloop_min_fails", type=int, default=3)
     ap.add_argument("--mem", default="4g")
     main(ap.parse_args())
