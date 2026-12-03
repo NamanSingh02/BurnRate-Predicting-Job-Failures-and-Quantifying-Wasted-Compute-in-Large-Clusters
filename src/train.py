@@ -15,7 +15,8 @@ from pyspark.ml.functions import vector_to_array
 from pyspark.sql import functions as F
 from common import FEATURES, get_spark, record_step, run_paths, write_json
 from features import add_submit_features
-from metrics import SCORE_DECIMALS, ranking_metrics
+import pandas as pd
+from metrics import SCORE_DECIMALS, binary_metrics, calibration_table
 
 
 def main(a):
@@ -52,6 +53,9 @@ def main(a):
     # job_in_train = 1 if any task of this job is in the training set; 0 = a job the model never saw.
     train_jobs = train.select("job_id").distinct().withColumn("job_in_train", F.lit(1))
     te = te.join(train_jobs, "job_id", "left").fillna({"job_in_train": 0})
+    # Same for users: user_in_train = 0 means the user-rate feature is just the global default.
+    train_users = train.select("user").distinct().withColumn("user_in_train", F.lit(1))
+    te = te.join(F.broadcast(train_users), "user", "left").fillna({"user_in_train": 0})
     tr, te = add_submit_features(tr), add_submit_features(te)
     # Fixed row order for training. GBT picks split points from a sample of rows, so its result depends
     # on how rows are ordered and partitioned. Without this, the same data gave GBT AUC-ROC 0.742 in one
@@ -84,13 +88,15 @@ def main(a):
 
     p.select("task_id", "job_id", "user", "submit_time", "label", "fail_kind", "priority", "priority_band",
              "sched_class", "cpu_req", "ram_req", "runtime_sec", "wasted_runtime_sec", "n_attempts",
-             "n_evicts", "n_fails", "n_kills", "crashloop_job", "job_in_train",
+             "n_evicts", "n_fails", "n_kills", "crashloop_job", "job_in_train", "user_in_train",
              "user_fail_rate", "prio_fail_rate", "lr_prob", "prob"
              ).write.mode("overwrite").parquet(P["preds"])
     # All metrics are computed from the saved predictions, so later analysis reads the same numbers.
     preds = spark.read.parquet(P["preds"]).cache()
     metrics["excluded_crashloop"] = a.exclude_crashloop
     metrics.update(evaluate(preds))
+    cal = [{"model": m, **row} for m, c in MODELS.items() for row in calibration_table(preds, c)]
+    pd.DataFrame(cal).to_csv(P["calibration"], index=False)
     gbt_model.write().overwrite().save(P["model"])
     rates.write.mode("overwrite").parquet(P["rates"])
     metrics["global_rate_train"] = glob
@@ -99,6 +105,10 @@ def main(a):
     print(f"train {metrics['n_train']:,} (pos {metrics['train_pos_rate']:.3f})   "
           f"test {metrics['n_test']:,} (pos {metrics['test_pos_rate']:.3f})")
     print_table("all test tasks", {"all": {k: metrics[k] for k in MODELS}})
+    print(f"\n  model                 P@5%    P@10%   Brier   (base rate {metrics['test_pos_rate']:.3f})")
+    for k in MODELS:
+        r = metrics[k]
+        print(f"  {k:20s}  {fmt(r['precision_at_5pct'])}   {fmt(r['precision_at_10pct'])}   {fmt(r['brier'])}")
     print_table("by fail kind (that kind vs FINISH)", metrics["by_fail_kind"])
     print_table("by priority band", metrics["by_priority_band"])
     print_table("test subsets", metrics["subsets"])
@@ -111,19 +121,20 @@ MODELS = {"baseline_user_rate": "user_fail_rate", "baseline_priority": "prio_fai
 
 
 def evaluate(preds):
-    out = {k: ranking_metrics(preds, c) for k, c in MODELS.items()}
+    out = {k: binary_metrics(preds, c) for k, c in MODELS.items()}
     kinds = [r.fail_kind for r in preds.select("fail_kind").distinct().collect() if r.fail_kind != "FINISH"]
     out["by_fail_kind"] = {
-        k: {m: ranking_metrics(preds.filter(F.col("fail_kind").isin(k, "FINISH")), c) for m, c in MODELS.items()}
+        k: {m: binary_metrics(preds.filter(F.col("fail_kind").isin(k, "FINISH")), c) for m, c in MODELS.items()}
         for k in sorted(kinds)}
     bands = [r.priority_band for r in preds.select("priority_band").distinct().collect()]
     out["by_priority_band"] = {
-        b: {m: ranking_metrics(preds.filter(F.col("priority_band") == b), c) for m, c in MODELS.items()}
+        b: {m: binary_metrics(preds.filter(F.col("priority_band") == b), c) for m, c in MODELS.items()}
         for b in sorted(bands)}
     # Test subsets: same models, fewer tasks.
     subsets = {"no_crashloop": F.col("crashloop_job") == 0,
-               "new_jobs_only": F.col("job_in_train") == 0}
-    out["subsets"] = {name: {m: ranking_metrics(preds.filter(cond), c) for m, c in MODELS.items()}
+               "new_jobs_only": F.col("job_in_train") == 0,
+               "new_users_only": F.col("user_in_train") == 0}
+    out["subsets"] = {name: {m: binary_metrics(preds.filter(cond), c) for m, c in MODELS.items()}
                       for name, cond in subsets.items()}
     return out
 

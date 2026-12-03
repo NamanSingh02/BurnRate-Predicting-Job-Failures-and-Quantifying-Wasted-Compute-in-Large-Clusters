@@ -37,3 +37,37 @@ def ranking_metrics(df, score, label="label"):
     return {"auc_roc": r.roc_num / (P * N) if P and N else None,
             "auc_pr": r.ap_num / P if P else None,
             "n": int(P + N), "positives": int(P)}
+
+
+def precision_at_top(table, frac, total):
+    """Share of positives among the top `frac` of tasks by score. A tie group that straddles the cut
+    is counted in proportion, so the result does not depend on row order."""
+    k = frac * total
+    g = table.filter(F.col("cum_n") >= k).orderBy(F.desc("s")).first()
+    if g is None or k == 0:
+        return None
+    before_n, before_pos = g.cum_n - g.n, g.cum_pos - g.pos
+    return (before_pos + g.pos * (k - before_n) / g.n) / k
+
+
+def binary_metrics(df, score, label="label"):
+    """Ranking metrics plus precision at the top 5% / 10% and the Brier score."""
+    out = ranking_metrics(df, score, label)
+    if not out["n"]:
+        return {**out, "precision_at_5pct": None, "precision_at_10pct": None, "brier": None}
+    t = score_table(df, score, label).cache()
+    out["precision_at_5pct"] = precision_at_top(t, 0.05, out["n"])
+    out["precision_at_10pct"] = precision_at_top(t, 0.10, out["n"])
+    t.unpersist()
+    out["brier"] = df.agg(F.avg((F.col(score) - F.col(label)) ** 2)).first()[0]
+    return out
+
+
+def calibration_table(df, score, bins=10, label="label"):
+    """Equal-width probability bins: tasks, mean predicted probability, observed bad rate."""
+    b = F.least(F.floor(F.col(score) * bins), F.lit(bins - 1)).cast("int")
+    rows = (df.groupBy(b.alias("bin"))
+            .agg(F.count("*").alias("n"), F.avg(score).alias("mean_pred"), F.avg(label).alias("observed_rate"))
+            .orderBy("bin").collect())
+    return [{"bin": r.bin, "lower": r.bin / bins, "upper": (r.bin + 1) / bins, "n": r.n,
+             "mean_pred": r.mean_pred, "observed_rate": r.observed_rate} for r in rows]

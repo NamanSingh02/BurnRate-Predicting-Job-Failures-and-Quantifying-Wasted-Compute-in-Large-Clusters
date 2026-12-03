@@ -75,7 +75,7 @@ def run_paths(run):
             "model": os.path.join(p, "model_gbt"), "rates": os.path.join(p, "user_rates"),
             "config": os.path.join(d, "config.json"), "data_summary": os.path.join(d, "data_summary.json"),
             "metrics": os.path.join(d, "metrics.json"), "cost_summary": os.path.join(d, "cost_summary.json"),
-            "cost_curve": os.path.join(d, "cost_curve.csv")}
+            "cost_curve": os.path.join(d, "cost_curve.csv"), "calibration": os.path.join(d, "calibration.csv")}
 
 
 def list_runs():

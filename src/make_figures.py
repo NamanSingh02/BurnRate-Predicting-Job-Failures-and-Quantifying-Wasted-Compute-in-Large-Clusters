@@ -90,3 +90,24 @@ ax.bar(k.index, k.values, color=[C["red"], C["amber"]][:len(k)])
 ax.set_title(f"Wasted compute by cause ({summ['wasted_share_of_compute']:.0%} of all compute)"); ax.set_ylabel("USD in test window")
 save("06_waste_by_cause")
 print("wrote", sorted(os.listdir(P["figures"])))
+
+# 7. calibration: does "30% risk" mean about 30% of such tasks go bad?
+MIN_BIN = 30
+if os.path.exists(P["calibration"]):
+    cal = pd.read_csv(P["calibration"])
+    names = {"baseline_user_rate": ("User-rate baseline", C["amber"]), "baseline_priority": ("Priority-only", C["violet"]),
+             "logistic_regression": ("Logistic regression", C["blue"]), "gbt": ("Gradient-boosted trees", C["green"])}
+    fig, ax = plt.subplots(2, 1, figsize=(8, 7), gridspec_kw={"height_ratios": [3, 1.2]}, sharex=True)
+    ax[0].plot([0, 1], [0, 1], color=FG, ls=":", lw=1, label="perfectly calibrated")
+    for m, (label, col) in names.items():
+        g = cal[(cal.model == m) & (cal.n >= MIN_BIN)]      # tiny bins only add noise; the csv keeps them all
+        ax[0].plot(g.mean_pred, g.observed_rate, marker="o", color=col, lw=2, label=label)
+    ax[0].set_ylabel("observed bad rate")
+    ax[0].set_title(f"Calibration on the test set (10 equal-width bins, bins with < {MIN_BIN} tasks hidden)", fontsize=11)
+    ax[0].legend(fontsize=9)
+    g = cal[cal.model == "gbt"]
+    ax[1].bar(g.lower + 0.05, g.n, width=0.09, color=C["green"])
+    ax[1].set_yscale("log"); ax[1].set_ylabel("GBT tasks\nper bin (log)"); ax[1].set_xlabel("predicted probability")
+    ax[1].set_xlim(0, 1)
+    save("07_calibration")
+    print("wrote", sorted(os.listdir(P["figures"])))

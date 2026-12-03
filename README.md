@@ -384,6 +384,14 @@ beats both baselines. On AUC-ROC it doesn't.
 - **No job leakage.** 92% of test tasks come from jobs with no task in training, and every model scores
   slightly *better* on them (GBT 0.795 / 0.576; `subsets.new_jobs_only` in
   `runs/2026-12-03_0018_after_issue5_new_jobs/metrics.json`). The model isn't just recognising jobs it has seen.
+- **GBT's probabilities can't be taken at face value** (`runs/2026-12-03_0128_after_issue6_metrics`,
+  `calibration.csv` and `figures/07_calibration.png`). GBT predicts a 15% average risk where 8% actually go bad.
+  2,528 test tasks it scored at about 90% were only 14% bad. Its Brier score (0.086) is worse than always
+  guessing the average rate (0.075). It's still the best at the very top: 72% of its top 5% are bad
+  (user-rate baseline 66%).
+- **Users never seen in training** (21% of test tasks, 25 users): the user-rate baseline is blind there, GBT
+  is *worse than random* (AUC-ROC 0.401), and priority-only is best (0.817), because for these users the
+  priority band is the main clue.
 - GBT results used to shift by about 0.02 between runs just because of row order. Since issue 3, training
   rows are put in a fixed order, so the same data always gives the same model.
 
@@ -404,9 +412,9 @@ beats both baselines. On AUC-ROC it doesn't.
 | 2 | Option to count KILL as "bad" (`--include_kill`), to report results both ways | ✅ done |
 | 3 | Split results by fail kind (EVICT / FAIL / BOTH) and priority band; "priority only" baseline | ✅ done |
 | 4b | Flag "crash-looping" jobs and report results with and without them | ✅ done |
-| 5 | Report results on brand-new jobs only (jobs never seen in training) | ✅ done, waiting for review |
-| 6 | More metrics: precision at top 5% / 10%, Brier score, calibration table and chart | ⏳ next |
-| 7 | Clearer cost model and a sensitivity table (recovery × overhead) | ⏳ |
+| 5 | Report results on brand-new jobs only (jobs never seen in training) | ✅ done |
+| 6 | More metrics: precision at top 5% / 10%, Brier score, calibration table and chart; new-users-only results | ✅ done, waiting for review |
+| 7 | Clearer cost model and a sensitivity table (recovery × overhead) | ⏳ next |
 | 8 | Use *actual* CPU usage (task_usage table) instead of *requested* CPU | ⏳ |
 | 9 | Drop tasks submitted in the last hours of the window (they haven't had time to fail) | ⏳ |
 | 10 | Scaling test on 10 / 25 / 50 / 100 parts | ⏳ |
