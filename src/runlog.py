@@ -11,7 +11,7 @@ import pandas as pd
 from common import RUNS_DIR, expand_files, run_paths, write_json
 
 INDEX = os.path.join(RUNS_DIR, "index.csv")
-MODEL_KEYS = ["baseline_user_rate", "baseline_priority", "logistic_regression", "gbt"]
+MODEL_KEYS = ["baseline_user_rate", "baseline_priority", "logistic_regression", "gbt", "gbt_calibrated"]
 CODE_PATHS = ["src", "stream", "scripts", "run_all.sh"]
 
 
@@ -77,6 +77,9 @@ def finish(a):
             row[f"{k}_auc_pr"] = m[k].get("auc_pr")
     row["best_threshold"] = cs.get("best_threshold")
     row["savings_share"] = cs.get("net_savings_share_of_waste")
+    row["threshold_chosen_on"] = cs.get("threshold_chosen_on", "test")
+    main = cs.get("by_model", {}).get(cs.get("model"), {})
+    row["savings_share_test_tuned"] = main.get("test_tuned", {}).get("net_savings_share_of_waste")
 
     idx = pd.read_csv(INDEX) if os.path.exists(INDEX) else pd.DataFrame()
     if len(idx):
@@ -104,7 +107,9 @@ def finish(a):
         lines += ["", f"Train {m.get('n_train', 0):,} tasks, test {m.get('n_test', 0):,} tasks.", ""]
     if cs:
         lines += ["## Cost", "",
-                  f"- Best threshold {cs.get('best_threshold')}, net savings {cs.get('net_savings_share_of_waste', 0):.1%} of waste",
+                  f"- Model {cs.get('model', 'gbt')}, threshold {cs.get('best_threshold')} chosen on "
+                  f"{cs.get('threshold_chosen_on', 'test')}, net savings {cs.get('net_savings_share_of_waste', 0):.1%} of test waste"
+                  + (" (threshold at the edge of the search range)" if cs.get("threshold_at_edge") else ""),
                   f"- Precision {fmt(cs.get('precision_at_best'))}, recall {fmt(cs.get('recall_at_best'))}",
                   f"- Assumptions: {cs.get('assumptions')}", ""]
     files = sorted(f for f in os.listdir(p["dir"]) if f != "README.md")

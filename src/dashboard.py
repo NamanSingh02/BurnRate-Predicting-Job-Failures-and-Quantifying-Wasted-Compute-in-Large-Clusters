@@ -55,6 +55,8 @@ if preds is None:
                "Showing saved summaries only; the cost what-if needs them.")
     st.stop()
 d = preds.copy()
+# The threshold is on the calibrated scale when the run has it (issue 7 onwards).
+d["score"] = d["prob_cal"] if "prob_cal" in d else d["prob"]
 usd_per_sec = d.cpu_req * cores / 3600 * price
 d["usd"] = usd_per_sec * d.runtime_sec                    # all attempts
 d["waste_usd"] = usd_per_sec * d.get("wasted_runtime_sec", d.runtime_sec.where(d.label == 1, 0.0))
@@ -74,9 +76,10 @@ with tab1:
             col.image(f"{F}/{img}", width="stretch")
 
 with tab2:
-    rows = [("User-rate baseline", "baseline_user_rate"), ("Logistic regression", "logistic_regression"),
-            ("Gradient-boosted trees", "gbt")]
-    tbl = pd.DataFrame([{"Model": n, "AUC-ROC": m[k]["auc_roc"], "AUC-PR": m[k]["auc_pr"]} for n, k in rows])
+    rows = [("User-rate baseline", "baseline_user_rate"), ("Priority-only baseline", "baseline_priority"),
+            ("Logistic regression", "logistic_regression"), ("Gradient-boosted trees", "gbt"),
+            ("GBT, calibrated", "gbt_calibrated")]
+    tbl = pd.DataFrame([{"Model": n, "AUC-ROC": m[k]["auc_roc"], "AUC-PR": m[k]["auc_pr"]} for n, k in rows if k in m])
     st.dataframe(tbl.style.format({"AUC-ROC": "{:.3f}", "AUC-PR": "{:.3f}"}), hide_index=True, width="stretch")
     st.caption(f"Time-based split: train {m['n_train']:,} tasks, test {m['n_test']:,} later tasks. "
                f"Random-guess AUC-PR = base rate {m['test_pos_rate']:.1%}.")
@@ -86,8 +89,12 @@ with tab2:
             col.image(f"{F}/{img}", width="stretch")
 
 with tab3:
-    thr = st.slider("Flag a task when predicted failure probability is at least", 0.05, 0.95, 0.20, 0.01, key="thr")
-    f = d.prob >= thr
+    cs_path = os.path.join(R, "cost_summary.json")
+    run_thr = json.load(open(cs_path)).get("best_threshold", 0.2) if os.path.exists(cs_path) else 0.2
+    thr = st.slider("Flag a task when predicted failure probability is at least", 0.01, 0.99,
+                    float(run_thr), 0.01, key=f"thr_{run}",
+                    help="Starts at this run's threshold, which was chosen on the validation period.")
+    f = d.score >= thr
     tp, fp, fn = (f & bad).sum(), (f & ~bad).sum(), (~f & bad).sum()
     avoided = recovery * d.loc[f, "waste_usd"].sum()
     cost = overhead * d.loc[f, "usd"].sum()
@@ -98,17 +105,19 @@ with tab3:
     c[3].metric("Waste avoided", f"${avoided:,.0f}")
     c[4].metric("Net savings", f"${avoided - cost:,.0f}")
 
-    ts = np.round(np.arange(0.05, 0.96, 0.01), 2)
+    ts = np.round(np.arange(0.01, 1.0, 0.01), 2)
     curve = []
     for t in ts:
-        g = d.prob >= t
+        g = d.score >= t
         av = recovery * d.loc[g, "waste_usd"].sum()
         oc = overhead * d.loc[g, "usd"].sum()
         curve.append({"threshold": t, "avoided waste": av, "overhead": oc, "net savings": av - oc})
     curve = pd.DataFrame(curve).set_index("threshold")
     best = curve["net savings"].idxmax()
     st.line_chart(curve, color=["#4ade80", "#f87171", "#fbbf24"])
-    st.caption(f"Best threshold under these assumptions: {best:.2f} "
+    st.caption(f"The run's own threshold ({run_thr:.2f}) was chosen on the validation period. "
+               f"The best threshold on this test window would be {best:.2f}; picking it here is optimistic "
+               f"because it uses the answers. "
                f"(net savings ${curve.loc[best, 'net savings']:,.0f}). Change the sidebar to see how sensitive this is.")
 
 with tab4:

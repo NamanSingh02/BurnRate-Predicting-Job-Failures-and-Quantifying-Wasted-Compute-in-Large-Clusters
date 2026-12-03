@@ -16,9 +16,16 @@ def main(a):
     run = a.run or latest_run()
     cut = json.load(open(run_paths(run)["metrics"]))["split_time_us"]
     print(f"replaying test-window submits of run {run}")
-    parts = sorted(glob.glob(a.events))[: a.max_files]
-    df = pd.concat([pd.read_csv(p, header=None, names=COLS, usecols=range(13)) for p in parts])
-    df = df[(df.event_type == 0) & (df.time > cut)].sort_values("time").head(a.limit)
+    # The test window is the END of the trace, so read part files from the last one backwards until we
+    # have enough test-window submits (reading the first files found none on the real trace).
+    chunks, n = [], 0
+    for path in sorted(glob.glob(a.events), reverse=True)[: a.max_files]:
+        d = pd.read_csv(path, header=None, names=COLS, usecols=range(13))
+        d = d[(d.event_type == 0) & (d.time > cut)]
+        chunks.append(d); n += len(d)
+        if n >= a.limit:
+            break
+    df = pd.concat(chunks).sort_values("time").head(a.limit)
     df[["sched_class", "priority", "task_index", "diff_machine"]] = df[["sched_class", "priority", "task_index", "diff_machine"]].astype("Int64")  # keep ints as ints in CSV
     print(f"replaying {len(df):,} submit events, {a.batch} per batch, every {a.every}s")
     if a.kafka:
@@ -48,7 +55,7 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int, default=3000)
     ap.add_argument("--batch", type=int, default=500)
     ap.add_argument("--every", type=float, default=3.0)
-    ap.add_argument("--max_files", type=int, default=3, help="read only this many part files")
+    ap.add_argument("--max_files", type=int, default=3, help="read at most this many part files, starting from the last")
     ap.add_argument("--kafka", default=None, help="host:port, e.g. localhost:9092")
     ap.add_argument("--topic", default="task_submits")
     main(ap.parse_args())

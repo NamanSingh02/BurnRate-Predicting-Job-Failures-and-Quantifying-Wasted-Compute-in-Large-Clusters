@@ -1,0 +1,614 @@
+diff --git a/src/common.py b/src/common.py
+index af16ab2..f9c43d1 100644
+--- a/src/common.py
++++ b/src/common.py
+@@ -75,7 +75,9 @@ def run_paths(run):
+             "model": os.path.join(p, "model_gbt"), "rates": os.path.join(p, "user_rates"),
+             "config": os.path.join(d, "config.json"), "data_summary": os.path.join(d, "data_summary.json"),
+             "metrics": os.path.join(d, "metrics.json"), "cost_summary": os.path.join(d, "cost_summary.json"),
+-            "cost_curve": os.path.join(d, "cost_curve.csv"), "calibration": os.path.join(d, "calibration.csv")}
++            "cost_curve": os.path.join(d, "cost_curve.csv"), "calibration": os.path.join(d, "calibration.csv"),
++            "val_preds": os.path.join(p, "val_preds"), "calibrator": os.path.join(p, "calibrator_isotonic"),
++            "sensitivity": os.path.join(d, "sensitivity.csv")}
+ 
+ 
+ def list_runs():
+diff --git a/src/cost.py b/src/cost.py
+index 6affb73..322dc70 100644
+--- a/src/cost.py
++++ b/src/cost.py
+@@ -1,59 +1,141 @@
+-"""Turns model scores into dollars: wasted compute, and net savings at each alert threshold.
++"""Turns model scores into dollars: wasted compute, and net savings from acting on the predictions.
++
++THE ACTION. When the model flags a task at submit time, it is placed on non-preemptible capacity
++instead of the shared pool. We assume that recovers `recovery` of the compute the task would have
++wasted (evictions avoided; failures are only partly avoidable), and costs an `overhead` premium on
++ALL compute of every flagged task, including false alarms (non-preemptible capacity is dearer).
++    net savings = recovery * waste of flagged tasks  -  overhead * compute of flagged tasks
++
++THE THRESHOLD is chosen on the VALIDATION period (last 15% of the training period) and then applied
++unchanged to the test period. The test set is never used to choose anything. The best threshold *on
++test* is also reported ("test_tuned"), only to show how optimistic choosing on test would be.
+ 
+ ASSUMPTIONS (state them on the slide, they are not facts from the trace):
+   cores_per_unit : trace CPU is normalized, 1.0 = largest machine. We assume that is 32 cores.
+   price          : $ per core-hour (cloud on-demand ballpark, default 0.04)
+-  recovery       : fraction of a doomed task's compute we save if we flag it at submit
+-  fa_cost        : intervention overhead on every flagged task, as a fraction of its compute
++  recovery       : share of a flagged task's waste that the action saves
++  overhead       : premium on the compute of every flagged task
++Net savings AS A SHARE OF WASTE, and the chosen threshold, do not depend on price or cores_per_unit:
++every dollar amount is (cpu_req * runtime) times the same constant price * cores_per_unit / 3600.
+ """
+-import argparse, json
++import argparse
+ import numpy as np
+ import pandas as pd
+ from common import record_step, run_paths, write_json
+ 
++THRESHOLDS = np.round(np.arange(0.01, 1.0, 0.01), 2)          # 0.01 ... 0.99
++SCORES = {"gbt_calibrated": "prob_cal", "gbt": "prob"}           # main model first
++SENS_RECOVERY = [0.25, 0.5, 0.75]
++SENS_OVERHEAD = [0.02, 0.05, 0.10, 0.20]
++
++
++def add_dollars(d, a):
++    usd_per_sec = d.cpu_req * a.cores_per_unit / 3600.0 * a.price
++    d = d.copy()
++    d["usd"] = usd_per_sec * d.runtime_sec                # compute of all attempts
++    d["waste_usd"] = usd_per_sec * d.wasted_runtime_sec   # attempts that ended in EVICT/FAIL
++    return d
++
++
++def curve(d, score, recovery, overhead):
++    """Net savings, precision, recall and share flagged at every threshold."""
++    s, bad = d[score].to_numpy(), (d.label == 1).to_numpy()
++    usd, waste = d.usd.to_numpy(), d.waste_usd.to_numpy()
++    total_waste, n_bad = waste.sum(), bad.sum()
++    rows = []
++    for t in THRESHOLDS:
++        f = s >= t
++        tp = int((f & bad).sum())
++        avoided, cost = recovery * waste[f].sum(), overhead * usd[f].sum()
++        rows.append({"threshold": t, "flagged": int(f.sum()), "flagged_share": f.mean(),
++                     "precision": tp / max(int(f.sum()), 1), "recall": tp / max(int(n_bad), 1),
++                     "avoided_usd": avoided, "overhead_usd": cost, "net_usd": avoided - cost,
++                     "net_share_of_waste": (avoided - cost) / total_waste if total_waste else None})
++    return pd.DataFrame(rows)
++
++
++def best_row(c):
++    """Highest net savings; on a tie, the lowest threshold."""
++    return c.loc[c.net_usd.idxmax()]
++
++
++def at(c, t):
++    return c.loc[np.isclose(c.threshold, t)].iloc[0]
++
++
++def evaluate(val, test, score, recovery, overhead):
++    cv, ct = curve(val, score, recovery, overhead), curve(test, score, recovery, overhead)
++    chosen = float(best_row(cv).threshold)
++    r, o = at(ct, chosen), best_row(ct)
++    edge = lambda t: bool(np.isclose(t, THRESHOLDS[0]) or np.isclose(t, THRESHOLDS[-1]))
++    return cv, ct, {
++        "threshold": chosen, "threshold_at_edge": edge(chosen),
++        "validation_net_share_of_waste": float(at(cv, chosen).net_share_of_waste),
++        "net_savings_usd": float(r.net_usd), "net_savings_share_of_waste": float(r.net_share_of_waste),
++        "precision": float(r.precision), "recall": float(r.recall), "flagged_share": float(r.flagged_share),
++        "test_tuned": {"note": "best threshold chosen ON THE TEST SET: optimistic, for comparison only",
++                       "threshold": float(o.threshold), "threshold_at_edge": edge(o.threshold),
++                       "net_savings_share_of_waste": float(o.net_share_of_waste),
++                       "precision": float(o.precision), "recall": float(o.recall),
++                       "flagged_share": float(o.flagged_share)}}
++
+ 
+ def main(a):
+     P = run_paths(a.run)
+     record_step(a.run, "cost", a)
+-    d = pd.read_parquet(P["preds"])
+-    # runtime_sec = all attempts of the task; wasted_runtime_sec = attempts that ended in EVICT/FAIL.
+-    usd_per_sec = d.cpu_req * a.cores_per_unit / 3600.0 * a.price
+-    d["usd"] = usd_per_sec * d.runtime_sec
+-    d["waste_usd"] = usd_per_sec * d.wasted_runtime_sec
+-    bad = d.label == 1
+-    total_waste = d.waste_usd.sum()
+-    total_usd = d.usd.sum()
+-    by_kind = d[bad].groupby("fail_kind").waste_usd.sum().to_dict()
++    test = add_dollars(pd.read_parquet(P["preds"]), a)
++    val = add_dollars(pd.read_parquet(P["val_preds"]), a)
+ 
+-    rows = []
+-    for t in np.round(np.arange(0.05, 0.96, 0.01), 2):
+-        f = d.prob >= t
+-        tp, fp = int((f & bad).sum()), int((f & ~bad).sum())
+-        fn = int((~f & bad).sum())
+-        avoided = a.recovery * d.loc[f, "waste_usd"].sum()
+-        overhead = a.fa_cost * d.loc[f, "usd"].sum()
+-        rows.append({"threshold": t, "flagged": int(f.sum()), "precision": tp / max(tp + fp, 1),
+-                     "recall": tp / max(tp + fn, 1), "avoided_usd": avoided,
+-                     "overhead_usd": overhead, "net_usd": avoided - overhead})
+-    c = pd.DataFrame(rows)
+-    best = c.loc[c.net_usd.idxmax()]
+-    c.to_csv(P["cost_curve"], index=False)
++    by_model, curves = {}, []
++    for name, col in SCORES.items():
++        cv, ct, res = evaluate(val, test, col, a.recovery, a.overhead)
++        by_model[name] = res
++        curves += [cv.assign(model=name, split="validation"), ct.assign(model=name, split="test")]
++    pd.concat(curves)[["model", "split", *curves[0].columns.drop(["model", "split"])]].to_csv(P["cost_curve"], index=False)
+ 
++    sens = []
++    for rec in SENS_RECOVERY:
++        for ov in SENS_OVERHEAD:
++            _, _, r = evaluate(val, test, SCORES["gbt_calibrated"], rec, ov)
++            sens.append({"recovery": rec, "overhead": ov, "threshold": r["threshold"],
++                         "threshold_at_edge": r["threshold_at_edge"],
++                         "net_savings_share_of_waste": r["net_savings_share_of_waste"],
++                         "validation_net_share_of_waste": r["validation_net_share_of_waste"],
++                         "precision": r["precision"], "recall": r["recall"], "flagged_share": r["flagged_share"],
++                         "test_tuned_share_of_waste": r["test_tuned"]["net_savings_share_of_waste"]})
++    pd.DataFrame(sens).to_csv(P["sensitivity"], index=False)
++
++    main_res = by_model["gbt_calibrated"]
++    total_waste, total_usd = test.waste_usd.sum(), test.usd.sum()
+     summary = {
++        "action": "flagged tasks run on non-preemptible capacity: recover `recovery` of their waste, "
++                  "pay `overhead` on all their compute",
+         "assumptions": {"cores_per_unit": a.cores_per_unit, "price_per_core_hour": a.price,
+-                        "recovery": a.recovery, "false_alarm_overhead": a.fa_cost},
++                        "recovery": a.recovery, "overhead": a.overhead},
++        "model": "gbt_calibrated", "threshold_chosen_on": "validation",
+         "test_window_total_compute_usd": total_usd,
+         "test_window_wasted_usd": total_waste,
+         "wasted_share_of_compute": total_waste / total_usd,
+-        "wasted_usd_by_kind": by_kind,
+-        "best_threshold": float(best.threshold),
+-        "net_savings_usd_at_best": float(best.net_usd),
+-        "net_savings_share_of_waste": float(best.net_usd / total_waste),
+-        "precision_at_best": float(best.precision), "recall_at_best": float(best.recall),
+-        "flagged_share_at_best": float(best.flagged / len(d)),
++        "wasted_usd_by_kind": test[test.label == 1].groupby("fail_kind").waste_usd.sum().to_dict(),
++        # headline numbers: calibrated GBT, threshold chosen on validation, measured on test
++        "best_threshold": main_res["threshold"], "threshold_at_edge": main_res["threshold_at_edge"],
++        "net_savings_usd_at_best": main_res["net_savings_usd"],
++        "net_savings_share_of_waste": main_res["net_savings_share_of_waste"],
++        "precision_at_best": main_res["precision"], "recall_at_best": main_res["recall"],
++        "flagged_share_at_best": main_res["flagged_share"],
++        "by_model": by_model,
+     }
+     write_json(summary, P["cost_summary"])
+-    print(json.dumps(summary, indent=2))
++
++    print(f"test waste ${total_waste:,.0f} of ${total_usd:,.0f} ({total_waste / total_usd:.1%})")
++    print(f"{'model':16s} {'chosen on':10s} {'thr':>5s} {'edge':>5s} {'savings':>8s} {'prec':>5s} {'recall':>6s} {'flagged':>7s}")
++    for name, r in by_model.items():
++        for label, x in (("validation", r), ("TEST(opt.)", r["test_tuned"])):
++            print(f"{name:16s} {label:10s} {x['threshold']:5.2f} {str(x['threshold_at_edge']):>5s} "
++                  f"{x['net_savings_share_of_waste']:8.1%} {x['precision']:5.2f} {x['recall']:6.2f} {x['flagged_share']:7.1%}")
++    print("\nsensitivity (gbt_calibrated, threshold chosen on validation, savings on test):")
++    print(pd.DataFrame(sens).pivot(index="recovery", columns="overhead", values="net_savings_share_of_waste")
++          .map(lambda v: f"{v:6.1%}").to_string())
+ 
+ 
+ if __name__ == "__main__":
+@@ -62,5 +144,6 @@ if __name__ == "__main__":
+     ap.add_argument("--cores_per_unit", type=float, default=32.0)
+     ap.add_argument("--price", type=float, default=0.04)
+     ap.add_argument("--recovery", type=float, default=0.5)
+-    ap.add_argument("--fa_cost", type=float, default=0.05)
++    ap.add_argument("--overhead", "--fa_cost", dest="overhead", type=float, default=0.05,
++                    help="premium on the compute of every flagged task (--fa_cost is the old name)")
+     main(ap.parse_args())
+diff --git a/src/dashboard.py b/src/dashboard.py
+index 5a5f7cb..4fcd4ea 100644
+--- a/src/dashboard.py
++++ b/src/dashboard.py
+@@ -55,6 +55,8 @@ if preds is None:
+                "Showing saved summaries only; the cost what-if needs them.")
+     st.stop()
+ d = preds.copy()
++# The threshold is on the calibrated scale when the run has it (issue 7 onwards).
++d["score"] = d["prob_cal"] if "prob_cal" in d else d["prob"]
+ usd_per_sec = d.cpu_req * cores / 3600 * price
+ d["usd"] = usd_per_sec * d.runtime_sec                    # all attempts
+ d["waste_usd"] = usd_per_sec * d.get("wasted_runtime_sec", d.runtime_sec.where(d.label == 1, 0.0))
+@@ -74,9 +76,10 @@ with tab1:
+             col.image(f"{F}/{img}", width="stretch")
+ 
+ with tab2:
+-    rows = [("User-rate baseline", "baseline_user_rate"), ("Logistic regression", "logistic_regression"),
+-            ("Gradient-boosted trees", "gbt")]
+-    tbl = pd.DataFrame([{"Model": n, "AUC-ROC": m[k]["auc_roc"], "AUC-PR": m[k]["auc_pr"]} for n, k in rows])
++    rows = [("User-rate baseline", "baseline_user_rate"), ("Priority-only baseline", "baseline_priority"),
++            ("Logistic regression", "logistic_regression"), ("Gradient-boosted trees", "gbt"),
++            ("GBT, calibrated", "gbt_calibrated")]
++    tbl = pd.DataFrame([{"Model": n, "AUC-ROC": m[k]["auc_roc"], "AUC-PR": m[k]["auc_pr"]} for n, k in rows if k in m])
+     st.dataframe(tbl.style.format({"AUC-ROC": "{:.3f}", "AUC-PR": "{:.3f}"}), hide_index=True, width="stretch")
+     st.caption(f"Time-based split: train {m['n_train']:,} tasks, test {m['n_test']:,} later tasks. "
+                f"Random-guess AUC-PR = base rate {m['test_pos_rate']:.1%}.")
+@@ -86,8 +89,12 @@ with tab2:
+             col.image(f"{F}/{img}", width="stretch")
+ 
+ with tab3:
+-    thr = st.slider("Flag a task when predicted failure probability is at least", 0.05, 0.95, 0.20, 0.01, key="thr")
+-    f = d.prob >= thr
++    cs_path = os.path.join(R, "cost_summary.json")
++    run_thr = json.load(open(cs_path)).get("best_threshold", 0.2) if os.path.exists(cs_path) else 0.2
++    thr = st.slider("Flag a task when predicted failure probability is at least", 0.01, 0.99,
++                    float(run_thr), 0.01, key=f"thr_{run}",
++                    help="Starts at this run's threshold, which was chosen on the validation period.")
++    f = d.score >= thr
+     tp, fp, fn = (f & bad).sum(), (f & ~bad).sum(), (~f & bad).sum()
+     avoided = recovery * d.loc[f, "waste_usd"].sum()
+     cost = overhead * d.loc[f, "usd"].sum()
+@@ -98,17 +105,19 @@ with tab3:
+     c[3].metric("Waste avoided", f"${avoided:,.0f}")
+     c[4].metric("Net savings", f"${avoided - cost:,.0f}")
+ 
+-    ts = np.round(np.arange(0.05, 0.96, 0.01), 2)
++    ts = np.round(np.arange(0.01, 1.0, 0.01), 2)
+     curve = []
+     for t in ts:
+-        g = d.prob >= t
++        g = d.score >= t
+         av = recovery * d.loc[g, "waste_usd"].sum()
+         oc = overhead * d.loc[g, "usd"].sum()
+         curve.append({"threshold": t, "avoided waste": av, "overhead": oc, "net savings": av - oc})
+     curve = pd.DataFrame(curve).set_index("threshold")
+     best = curve["net savings"].idxmax()
+     st.line_chart(curve, color=["#4ade80", "#f87171", "#fbbf24"])
+-    st.caption(f"Best threshold under these assumptions: {best:.2f} "
++    st.caption(f"The run's own threshold ({run_thr:.2f}) was chosen on the validation period. "
++               f"The best threshold on this test window would be {best:.2f}; picking it here is optimistic "
++               f"because it uses the answers. "
+                f"(net savings ${curve.loc[best, 'net savings']:,.0f}). Change the sidebar to see how sensitive this is.")
+ 
+ with tab4:
+diff --git a/src/make_figures.py b/src/make_figures.py
+index ec0932b..ddf6b7d 100644
+--- a/src/make_figures.py
++++ b/src/make_figures.py
+@@ -54,11 +54,13 @@ ax[1].set_title(f"ROC (AUC {metrics['gbt']['auc_roc']:.2f})"); ax[1].set_xlabel(
+ save("02_pr_roc")
+ 
+ # 3. model comparison
+-names = ["User-rate baseline", "Logistic regression", "Gradient-boosted trees"]
+-keys = ["baseline_user_rate", "logistic_regression", "gbt"]
+-fig, ax = plt.subplots(figsize=(8, 4.2))
++names = ["User-rate\nbaseline", "Priority-only\nbaseline", "Logistic\nregression", "GBT", "GBT\ncalibrated"]
++keys = ["baseline_user_rate", "baseline_priority", "logistic_regression", "gbt", "gbt_calibrated"]
++names = [n for n, k in zip(names, keys) if k in metrics]
++keys = [k for k in keys if k in metrics]
++fig, ax = plt.subplots(figsize=(9, 4.4))
+ w = 0.38
+-x = range(3)
++x = range(len(keys))
+ ax.bar([i - w / 2 for i in x], [metrics[k]["auc_pr"] for k in keys], w, color=C["amber"], label="AUC-PR")
+ ax.bar([i + w / 2 for i in x], [metrics[k]["auc_roc"] for k in keys], w, color=C["blue"], label="AUC-ROC")
+ ax.axhline(metrics["test_pos_rate"], color=C["red"], ls="--", lw=1, label="random (AUC-PR)")
+@@ -72,15 +74,24 @@ fig, ax = plt.subplots(figsize=(8, 4.2))
+ ax.barh(fi.index, fi.values, color=C["violet"]); ax.set_title("GBT feature importance"); ax.set_xlabel("importance")
+ save("04_feature_importance")
+ 
+-# 5. cost curve
++# 5. cost curve: calibrated GBT on the test window; threshold chosen on validation
++cm = summ.get("model", "gbt")
++ct = curve[(curve.model == cm) & (curve.split == "test")] if "split" in curve else curve
++cv = curve[(curve.model == cm) & (curve.split == "validation")] if "split" in curve else None
+ fig, ax = plt.subplots(figsize=(9, 4.4))
+-ax.plot(curve.threshold, curve.avoided_usd, color=C["green"], lw=2, label="avoided waste")
+-ax.plot(curve.threshold, curve.overhead_usd, color=C["red"], lw=2, label="intervention overhead")
+-ax.plot(curve.threshold, curve.net_usd, color=C["amber"], lw=3, label="net savings")
++ax.plot(ct.threshold, ct.avoided_usd, color=C["green"], lw=2, label="avoided waste (test)")
++ax.plot(ct.threshold, ct.overhead_usd, color=C["red"], lw=2, label="overhead (test)")
++ax.plot(ct.threshold, ct.net_usd, color=C["amber"], lw=3, label="net savings (test)")
+ bt = summ["best_threshold"]
+-ax.axvline(bt, color=FG, ls=":", lw=1)
+-ax.set_title(f"Net savings vs alert threshold (best {bt:.2f})"); ax.set_xlabel("flag a task when P(fail) >="); ax.set_ylabel("USD in test window")
+-ax.legend()
++ax.axvline(bt, color=FG, ls=":", lw=1, label=f"threshold chosen on validation ({bt:.2f})")
++if cv is not None:
++    ax2 = ax.twinx()
++    ax2.plot(cv.threshold, cv.net_share_of_waste * 100, color=C["violet"], lw=1.5, ls="--", label="net savings, validation (% of waste)")
++    ax2.set_ylabel("validation: % of waste saved"); ax2.grid(False)
++    ax2.legend(loc="lower left", fontsize=9)
++ax.set_title(f"Net savings vs alert threshold ({summ['net_savings_share_of_waste']:.0%} of test waste saved)")
++ax.set_xlabel("flag a task when calibrated P(bad) >="); ax.set_ylabel("USD in test window")
++ax.legend(loc="upper right", fontsize=9)
+ save("05_cost_curve")
+ 
+ # 6. where the waste comes from
+@@ -96,10 +107,13 @@ MIN_BIN = 30
+ if os.path.exists(P["calibration"]):
+     cal = pd.read_csv(P["calibration"])
+     names = {"baseline_user_rate": ("User-rate baseline", C["amber"]), "baseline_priority": ("Priority-only", C["violet"]),
+-             "logistic_regression": ("Logistic regression", C["blue"]), "gbt": ("Gradient-boosted trees", C["green"])}
++             "logistic_regression": ("Logistic regression", C["blue"]), "gbt": ("GBT (uncalibrated)", C["green"]),
++             "gbt_calibrated": ("GBT calibrated (isotonic, fit on validation)", C["red"])}
+     fig, ax = plt.subplots(2, 1, figsize=(8, 7), gridspec_kw={"height_ratios": [3, 1.2]}, sharex=True)
+     ax[0].plot([0, 1], [0, 1], color=FG, ls=":", lw=1, label="perfectly calibrated")
+     for m, (label, col) in names.items():
++        if m not in set(cal.model):
++            continue
+         g = cal[(cal.model == m) & (cal.n >= MIN_BIN)]      # tiny bins only add noise; the csv keeps them all
+         ax[0].plot(g.mean_pred, g.observed_rate, marker="o", color=col, lw=2, label=label)
+     ax[0].set_ylabel("observed bad rate")
+diff --git a/src/runlog.py b/src/runlog.py
+index 80e966d..82d3ced 100644
+--- a/src/runlog.py
++++ b/src/runlog.py
+@@ -11,7 +11,7 @@ import pandas as pd
+ from common import RUNS_DIR, expand_files, run_paths, write_json
+ 
+ INDEX = os.path.join(RUNS_DIR, "index.csv")
+-MODEL_KEYS = ["baseline_user_rate", "baseline_priority", "logistic_regression", "gbt"]
++MODEL_KEYS = ["baseline_user_rate", "baseline_priority", "logistic_regression", "gbt", "gbt_calibrated"]
+ CODE_PATHS = ["src", "stream", "scripts", "run_all.sh"]
+ 
+ 
+@@ -77,6 +77,9 @@ def finish(a):
+             row[f"{k}_auc_pr"] = m[k].get("auc_pr")
+     row["best_threshold"] = cs.get("best_threshold")
+     row["savings_share"] = cs.get("net_savings_share_of_waste")
++    row["threshold_chosen_on"] = cs.get("threshold_chosen_on", "test")
++    main = cs.get("by_model", {}).get(cs.get("model"), {})
++    row["savings_share_test_tuned"] = main.get("test_tuned", {}).get("net_savings_share_of_waste")
+ 
+     idx = pd.read_csv(INDEX) if os.path.exists(INDEX) else pd.DataFrame()
+     if len(idx):
+@@ -104,7 +107,9 @@ def finish(a):
+         lines += ["", f"Train {m.get('n_train', 0):,} tasks, test {m.get('n_test', 0):,} tasks.", ""]
+     if cs:
+         lines += ["## Cost", "",
+-                  f"- Best threshold {cs.get('best_threshold')}, net savings {cs.get('net_savings_share_of_waste', 0):.1%} of waste",
++                  f"- Model {cs.get('model', 'gbt')}, threshold {cs.get('best_threshold')} chosen on "
++                  f"{cs.get('threshold_chosen_on', 'test')}, net savings {cs.get('net_savings_share_of_waste', 0):.1%} of test waste"
++                  + (" (threshold at the edge of the search range)" if cs.get("threshold_at_edge") else ""),
+                   f"- Precision {fmt(cs.get('precision_at_best'))}, recall {fmt(cs.get('recall_at_best'))}",
+                   f"- Assumptions: {cs.get('assumptions')}", ""]
+     files = sorted(f for f in os.listdir(p["dir"]) if f != "README.md")
+diff --git a/src/train.py b/src/train.py
+index 8773cb7..68c25af 100644
+--- a/src/train.py
++++ b/src/train.py
+@@ -1,23 +1,36 @@
+-"""Time-based split, leakage-safe user feature, two baselines vs logistic regression vs GBT.
++"""Time-based splits, leakage-safe user feature, two baselines vs logistic regression vs GBT.
+ 
+-Baselines (no model, one number per task, learned from the training period only):
++Three time periods, never shuffled:
++  fit        first 85% (--val_frac) of the training period: models, user rates, priority rates
++  validation last 15% of the training period: isotonic calibration of GBT, and cost.py's threshold
++  test       last 30% (1 - --train_frac) of all tasks: only scored, never used for any choice
++Nothing is refit on fit + validation afterwards: the test set is scored by exactly the model,
++lookup tables, calibrator and threshold that were chosen before it.
++
++Baselines (no model, one number per task, learned from the fit period only):
+   baseline_user_rate : the user's smoothed failure rate
+   baseline_priority  : the smoothed failure rate of the task's priority level ("just read priority")
++gbt_calibrated is GBT's probability passed through an isotonic regression fit on validation.
+ Every model is scored on the whole test set, per fail kind (that kind vs FINISH), per priority band,
+-and on test subsets (e.g. without crash-looping jobs). --exclude_crashloop drops crash-looping jobs
+-from both train and test.
++and on test subsets. --exclude_crashloop drops crash-looping jobs from all three periods.
+ """
+ import argparse, json
+ from pyspark.ml import Pipeline
+ from pyspark.ml.classification import GBTClassifier, LogisticRegression
+ from pyspark.ml.feature import StandardScaler, VectorAssembler
+ from pyspark.ml.functions import vector_to_array
++from pyspark.ml.regression import IsotonicRegression
+ from pyspark.sql import functions as F
+ from common import FEATURES, get_spark, record_step, run_paths, write_json
+ from features import add_submit_features
+ import pandas as pd
+ from metrics import SCORE_DECIMALS, binary_metrics, calibration_table
+ 
++PRED_COLS = ["task_id", "job_id", "user", "submit_time", "label", "fail_kind", "priority", "priority_band",
++             "sched_class", "cpu_req", "ram_req", "runtime_sec", "wasted_runtime_sec", "n_attempts",
++             "n_evicts", "n_fails", "n_kills", "crashloop_job", "job_in_train", "user_in_train",
++             "user_fail_rate", "prio_fail_rate", "lr_prob", "prob", "prob_cal"]
++
+ 
+ def main(a):
+     P = run_paths(a.run)
+@@ -25,46 +38,52 @@ def main(a):
+     spark = get_spark("burnrate-train", a.mem)
+     t = spark.read.parquet(P["tasks"]).cache()
+ 
+-    # Time split: train on the earlier 70 percent, test on the later 30 percent. The split time is
+-    # computed on ALL tasks, before any exclusion, so runs with and without exclusions share one
+-    # test window (otherwise removing train tasks moves the cut and shuffles tasks between sets).
++    # Test split: the last 30 percent of tasks by submit time. Computed on ALL tasks, before any
++    # exclusion, so runs with and without exclusions share one test window.
+     cut = t.approxQuantile("submit_time", [a.train_frac], 0.001)[0]
+     if a.exclude_crashloop:
+         t = t.filter(F.col("crashloop_job") == 0)
+-    train = t.filter(F.col("submit_time") <= cut)
++    train_all = t.filter(F.col("submit_time") <= cut)
+     test = t.filter(F.col("submit_time") > cut)
+-    glob = train.agg(F.avg("label")).first()[0]
++    # Validation split: the last 15 percent of the training period, by time.
++    val_cut = train_all.approxQuantile("submit_time", [1 - a.val_frac], 0.001)[0]
++    fit = train_all.filter(F.col("submit_time") <= val_cut)
++    val = train_all.filter(F.col("submit_time") > val_cut)
++    glob = fit.agg(F.avg("label")).first()[0]
+     m = a.smooth
+ 
+-    # User failure rate (smoothed). On train rows we remove the row's own label
+-    # (leave one out) so the model cannot learn from its own answer.
+-    stats = (train.groupBy("user").agg(F.count("*").alias("n"), F.sum("label").alias("f")))
++    # User failure rate (smoothed), from the fit period. On fit rows we remove the row's own label
++    # (leave one out) so the model cannot learn from its own answer. Validation and test rows get the
++    # full fit-period rate. (Suspected cause of inflated GBT probabilities; left unchanged on purpose.)
++    stats = (fit.groupBy("user").agg(F.count("*").alias("n"), F.sum("label").alias("f")))
+     rates = stats.withColumn("user_fail_rate",
+                              (F.col("f") + m * glob) / (F.col("n") + m)).select("user", "user_fail_rate")
+-    tr = (train.join(stats, "user", "left")
++    tr = (fit.join(stats, "user", "left")
+           .withColumn("user_fail_rate",
+                       (F.col("f") - F.col("label") + m * glob) / (F.col("n") - 1 + m)))
+-    te = test.join(F.broadcast(rates), "user", "left").fillna({"user_fail_rate": glob})
+-    # Priority-only baseline: failure rate of each priority level in train (smoothed like the user rate).
+-    prio_rates = (train.groupBy("priority").agg(F.count("*").alias("n"), F.sum("label").alias("f"))
++    # Priority-only baseline: failure rate of each priority level in the fit period (smoothed).
++    prio_rates = (fit.groupBy("priority").agg(F.count("*").alias("n"), F.sum("label").alias("f"))
+                   .select("priority", ((F.col("f") + m * glob) / (F.col("n") + m)).alias("prio_fail_rate")))
+-    te = te.join(F.broadcast(prio_rates), "priority", "left").fillna({"prio_fail_rate": glob})
+-    # Job leakage check: tasks of the same job are very alike, and a job can span the split time.
+-    # job_in_train = 1 if any task of this job is in the training set; 0 = a job the model never saw.
+-    train_jobs = train.select("job_id").distinct().withColumn("job_in_train", F.lit(1))
+-    te = te.join(train_jobs, "job_id", "left").fillna({"job_in_train": 0})
+-    # Same for users: user_in_train = 0 means the user-rate feature is just the global default.
+-    train_users = train.select("user").distinct().withColumn("user_in_train", F.lit(1))
+-    te = te.join(F.broadcast(train_users), "user", "left").fillna({"user_in_train": 0})
+-    tr, te = add_submit_features(tr), add_submit_features(te)
++    # job_in_train / user_in_train = 1 if the job / user has any task in the fit period.
++    fit_jobs = fit.select("job_id").distinct().withColumn("job_in_train", F.lit(1))
++    fit_users = fit.select("user").distinct().withColumn("user_in_train", F.lit(1))
++
++    def scoring_rows(df):
++        """Validation and test rows: everything looked up from the fit period only."""
++        df = (df.join(F.broadcast(rates), "user", "left").fillna({"user_fail_rate": glob})
++              .join(F.broadcast(prio_rates), "priority", "left").fillna({"prio_fail_rate": glob})
++              .join(fit_jobs, "job_id", "left").fillna({"job_in_train": 0})
++              .join(F.broadcast(fit_users), "user", "left").fillna({"user_in_train": 0}))
++        return add_submit_features(df)
++
++    va, te = scoring_rows(val), scoring_rows(test)
++    tr = add_submit_features(tr)
+     # Fixed row order for training. GBT picks split points from a sample of rows, so its result depends
+     # on how rows are ordered and partitioned. Without this, the same data gave GBT AUC-ROC 0.742 in one
+     # run and 0.763 in another, just because Spark planned upstream steps differently.
+     tr = tr.repartition(a.partitions, "task_id").sortWithinPartitions("task_id").cache()
+ 
+-    pos = tr.agg(F.avg("label")).first()[0]
+-    # No class weights on purpose: keeps probabilities calibrated so cost.py can pick the threshold.
+-
++    # No class weights on purpose: keeps probabilities closer to real rates for the cost model.
+     asm = VectorAssembler(inputCols=FEATURES, outputCol="raw_features", handleInvalid="keep")
+     gbt = GBTClassifier(featuresCol="raw_features", labelCol="label",
+                         maxIter=a.iters, maxDepth=a.depth, seed=42)
+@@ -72,37 +91,49 @@ def main(a):
+                                LogisticRegression(featuresCol="features", labelCol="label")])
+     gbt_pipe = Pipeline(stages=[asm, gbt])
+ 
+-    metrics = {"n_train": tr.count(), "n_test": te.count(), "train_pos_rate": pos,
+-               "test_pos_rate": te.agg(F.avg("label")).first()[0], "split_time_us": cut}
++    metrics = {"n_train": tr.count(), "n_val": va.count(), "n_test": te.count(),
++               "train_pos_rate": tr.agg(F.avg("label")).first()[0],
++               "val_pos_rate": va.agg(F.avg("label")).first()[0],
++               "test_pos_rate": te.agg(F.avg("label")).first()[0],
++               "split_time_us": cut, "val_split_time_us": val_cut,
++               "note": "n_train = fit period only (first 85% of the training period); models are not refit."}
+ 
+     prob1 = F.round(vector_to_array("probability")[1], SCORE_DECIMALS)
+     lr_model = lr_pipe.fit(tr)
+-    lr_p = lr_model.transform(te).select("task_id", prob1.alias("lr_prob"))
+-
+     gbt_model = gbt_pipe.fit(tr)
+-    p = gbt_model.transform(te).withColumn("prob", prob1).join(lr_p, "task_id")
++
++    def predict(df):
++        lr_p = lr_model.transform(df).select("task_id", prob1.alias("lr_prob"))
++        return gbt_model.transform(df).withColumn("prob", prob1).join(lr_p, "task_id")
++
++    # Isotonic calibration of GBT, fit on validation only.
++    pv = predict(va).cache()
++    iso = IsotonicRegression(featuresCol="prob", labelCol="label", predictionCol="prob_cal",
++                             isotonic=True).fit(pv)
++    calibrate = lambda df: iso.transform(df).withColumn("prob_cal", F.round("prob_cal", SCORE_DECIMALS))
++    calibrate(pv).select(*PRED_COLS).write.mode("overwrite").parquet(P["val_preds"])
++    calibrate(predict(te)).select(*PRED_COLS).write.mode("overwrite").parquet(P["preds"])
+ 
+     imp = gbt_model.stages[-1].featureImportances.toArray()
+     fi = sorted(zip(FEATURES, imp), key=lambda x: -x[1])
+     metrics["gbt_feature_importance"] = {k: float(v) for k, v in fi}
+ 
+-    p.select("task_id", "job_id", "user", "submit_time", "label", "fail_kind", "priority", "priority_band",
+-             "sched_class", "cpu_req", "ram_req", "runtime_sec", "wasted_runtime_sec", "n_attempts",
+-             "n_evicts", "n_fails", "n_kills", "crashloop_job", "job_in_train", "user_in_train",
+-             "user_fail_rate", "prio_fail_rate", "lr_prob", "prob"
+-             ).write.mode("overwrite").parquet(P["preds"])
+     # All metrics are computed from the saved predictions, so later analysis reads the same numbers.
+     preds = spark.read.parquet(P["preds"]).cache()
++    vpreds = spark.read.parquet(P["val_preds"]).cache()
+     metrics["excluded_crashloop"] = a.exclude_crashloop
+     metrics.update(evaluate(preds))
++    metrics["validation"] = {k: binary_metrics(vpreds, c) for k, c in MODELS.items()}
+     cal = [{"model": m, **row} for m, c in MODELS.items() for row in calibration_table(preds, c)]
+     pd.DataFrame(cal).to_csv(P["calibration"], index=False)
+     gbt_model.write().overwrite().save(P["model"])
++    iso.write().overwrite().save(P["calibrator"])
+     rates.write.mode("overwrite").parquet(P["rates"])
+     metrics["global_rate_train"] = glob
+ 
+     write_json(metrics, P["metrics"])
+-    print(f"train {metrics['n_train']:,} (pos {metrics['train_pos_rate']:.3f})   "
++    print(f"fit {metrics['n_train']:,} (pos {metrics['train_pos_rate']:.3f})   "
++          f"validation {metrics['n_val']:,} (pos {metrics['val_pos_rate']:.3f})   "
+           f"test {metrics['n_test']:,} (pos {metrics['test_pos_rate']:.3f})")
+     print_table("all test tasks", {"all": {k: metrics[k] for k in MODELS}})
+     print(f"\n  model                 P@5%    P@10%   Brier   (base rate {metrics['test_pos_rate']:.3f})")
+@@ -112,12 +143,13 @@ def main(a):
+     print_table("by fail kind (that kind vs FINISH)", metrics["by_fail_kind"])
+     print_table("by priority band", metrics["by_priority_band"])
+     print_table("test subsets", metrics["subsets"])
++    print_table("validation (used for calibration and threshold, not a result)", {"validation": metrics["validation"]})
+     print("feature importance:", [(k, round(v, 3)) for k, v in fi])
+ 
+ 
+ # model name -> score column in the saved predictions
+ MODELS = {"baseline_user_rate": "user_fail_rate", "baseline_priority": "prio_fail_rate",
+-          "logistic_regression": "lr_prob", "gbt": "prob"}
++          "logistic_regression": "lr_prob", "gbt": "prob", "gbt_calibrated": "prob_cal"}
+ 
+ 
+ def evaluate(preds):
+@@ -157,6 +189,8 @@ if __name__ == "__main__":
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--run", required=True)
+     ap.add_argument("--train_frac", type=float, default=0.7)
++    ap.add_argument("--val_frac", type=float, default=0.15,
++                    help="last share of the training period held out for calibration and threshold choice")
+     ap.add_argument("--smooth", type=float, default=20.0)
+     ap.add_argument("--iters", type=int, default=60)
+     ap.add_argument("--depth", type=int, default=5)
+diff --git a/stream/stream_score.py b/stream/stream_score.py
+index fc5b7eb..89dcc1c 100644
+--- a/stream/stream_score.py
++++ b/stream/stream_score.py
+@@ -9,6 +9,7 @@ import argparse, json, os, sys, time
+ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+ import pandas as pd
+ from pyspark.ml import PipelineModel
++from pyspark.ml.regression import IsotonicRegressionModel
+ from pyspark.ml.functions import vector_to_array
+ from pyspark.sql import functions as F
+ from common import EVENT_DDL, EVENT_SCHEMA, get_spark, latest_run, run_paths
+@@ -21,6 +22,8 @@ def main(a):
+     print(f"scoring with run {run}")
+     spark = get_spark("burnrate-stream", "2g", 4)
+     model = PipelineModel.load(P["model"])
++    # Runs from issue 7 on have an isotonic calibrator, and their threshold is on the calibrated scale.
++    calibrator = IsotonicRegressionModel.load(P["calibrator"]) if os.path.exists(P["calibrator"]) else None
+     rates = spark.read.parquet(P["rates"])
+     thr = json.load(open(P["cost_summary"]))["best_threshold"] if os.path.exists(P["cost_summary"]) else 0.5
+     glob = rates.agg(F.avg("user_fail_rate")).first()[0]
+@@ -36,8 +39,12 @@ def main(a):
+     subs = raw.filter(F.col("event_type") == 0).withColumnRenamed("time", "submit_time")
+     subs = subs.join(F.broadcast(rates), "user", "left").fillna({"user_fail_rate": glob})
+     scored = (model.transform(add_submit_features(subs))
+-              .withColumn("risk", vector_to_array("probability")[1])
+-              .withColumn("flag", F.col("risk") >= thr))
++              .withColumn("prob", vector_to_array("probability")[1]))
++    if calibrator is not None:
++        scored = calibrator.setFeaturesCol("prob").setPredictionCol("risk").transform(scored)
++    else:
++        scored = scored.withColumn("risk", F.col("prob"))
++    scored = scored.withColumn("flag", F.col("risk") >= thr)
+ 
+     log = os.path.join(P["dir"], "stream_log.csv")
+     top_csv = os.path.join(P["dir"], "stream_top.csv")

@@ -81,6 +81,7 @@ arrive, for the live demo), **pandas** (small tables), and **Streamlit** (the da
 | **Logistic regression (LR)** | A simple, classic model: a weighted sum of the features. |
 | **Gradient-boosted trees (GBT)** | A stronger model made of many small decision trees, each fixing the mistakes of the previous ones. |
 | **Train / test split** | We learn from the earlier 70% of tasks (train) and grade on the later 30% (test). Splitting by time imitates real life: you only ever predict the future. |
+| **Validation set** | The last 15% of the training period, held back from model training. We use it to make choices (the alert threshold, the calibration) so that the test set is never used for any choice. |
 | **Leakage** | When information from the future, or from the answer itself, sneaks into the inputs. It makes results look too good. We work hard to avoid it. |
 | **Probability / score** | The model's output, from 0 to 1: how likely it thinks the task is to fail. |
 | **Threshold** | The cut-off where we "flag" a task. For example, flag if probability ≥ 0.16. |
@@ -89,6 +90,7 @@ arrive, for the live demo), **pandas** (small tables), and **Streamlit** (the da
 | **AUC-ROC** | One number for how well the model ranks failing tasks above good ones. 0.5 = coin flip, 1.0 = perfect. |
 | **AUC-PR** | Similar, but focused on the rare "bad" tasks. A random guess scores the failure rate (about 0.08 here), so judge AUC-PR against that, not against 0.5. |
 | **Calibration** | Whether "30% risk" really means about 30 out of 100 such tasks fail. Matters for the cost model. |
+| **Isotonic calibration** | A correction step that re-maps the model's scores so they match observed rates, keeping their order. We fit it on the validation set. |
 | **Core-hour** | One CPU core used for one hour. We price waste in core-hours, then in dollars. |
 | **Parquet** | A compressed table file format that Spark reads fast. Our processed data is stored as parquet. |
 | **Run** | One full execution of the pipeline. Every run is saved in its own folder (see section 8). |
@@ -150,23 +152,31 @@ arrive, for the live demo), **pandas** (small tables), and **Streamlit** (the da
   ends, or cancelled (KILL) with no failure. Every dropped group is counted in `data_summary.json`.
 
 **Step 2, train and grade the models** ([src/train.py](src/train.py)).
-- Sorts tasks by submit time: the first 70% are for learning, the last 30% are for grading.
-- Computes each user's past failure rate from the training period only. It's "smoothed": a user with 2
+- Sorts tasks by submit time into three periods: the first 70% are the **training period**, the last 30%
+  are the **test period** (only graded, never used for any choice). The last 15% of the training period
+  is held back as the **validation period**, so models are trained on the first 85% (the "fit" period).
+- Computes each user's past failure rate from the fit period only. It's "smoothed": a user with 2
   tasks doesn't get 0% or 100%, they get pulled toward the average. On training rows each task's own
   outcome is left out ("leave-one-out"), so the model can't cheat by seeing its own answer.
-- Trains **logistic regression** and **gradient-boosted trees**, then grades them, and the user-rate
-  baseline, with AUC-ROC and AUC-PR ([src/metrics.py](src/metrics.py) computes these exactly).
+- Trains **logistic regression** and **gradient-boosted trees** on the fit period.
+- Fits an **isotonic calibration** of GBT's probabilities on the validation period ("GBT calibrated").
+- Grades every model and both baselines on the test period ([src/metrics.py](src/metrics.py) computes the
+  metrics exactly). Nothing is retrained on the full training period afterwards: the test set is scored
+  by exactly the model, calibration and threshold that were chosen before it.
 
 **Step 3, put a price on it** ([src/cost.py](src/cost.py)).
 - Converts each task's runtime into core-hours (CPU requested × an assumed 32 cores per machine × hours),
   then into dollars (an assumed $0.04 per core-hour).
-- The imagined action: when the model flags a task, we run it on safe capacity. We assume this **recovers
-  50%** of its waste and costs a **5% overhead** on every flagged task (including false alarms).
-- Tries every threshold from 0.05 to 0.95 and keeps the one with the highest net savings.
+- The action: when the model flags a task, it runs on **non-preemptible capacity** (machines where it can't
+  be evicted). We assume this **recovers 50%** of its waste and costs a **5% premium** on all compute of
+  every flagged task, including false alarms.
+- Tries every threshold from 0.01 to 0.99 **on the validation period**, keeps the one with the highest net
+  savings there, and then reports what that threshold saves on the test period.
+- Also writes `sensitivity.csv`: the same procedure for recovery 25 / 50 / 75% × overhead 2 / 5 / 10 / 20%.
 - **These dollar figures are scenario numbers based on our assumptions, not facts from the trace.**
   Always say so when presenting.
 
-**Step 4, charts** ([src/make_figures.py](src/make_figures.py)). Six dark-theme PNGs for the slides.
+**Step 4, charts** ([src/make_figures.py](src/make_figures.py)). Seven dark-theme PNGs for the slides.
 
 **Step 5, bookkeeping** ([src/runlog.py](src/runlog.py)). Writes a short README for the run and adds a
 row to `runs/index.csv`, so we can compare runs side by side.
@@ -370,6 +380,11 @@ presentation: it shows why we check our results.
 A random guess would get AUC-PR ≈ 0.08. On AUC-PR (the metric that matters when bad tasks are rare), GBT
 beats both baselines. On AUC-ROC it doesn't.
 
+**Since issue 7, models are trained on only the first 85% of the training period** (the rest is validation).
+With that less data, GBT drops to AUC-ROC 0.754 / AUC-PR **0.410**, below the user-rate baseline (0.784 / 0.480,
+which barely changes), and the calibrated GBT gets 0.700 / 0.338 (`runs/2026-12-03_0238_after_issue7_validation_cost`).
+This is another sign that GBT's lead in the table above is fragile.
+
 **What we can and can't predict** (same run, `by_fail_kind` and `by_priority_band` in `metrics.json`)
 - **Evictions are predictable** (GBT AUC-PR 0.600 vs 6.5% by chance). **Crashes (FAIL) are not**:
   every model is close to random (AUC-ROC 0.44–0.56). In practice this is an *eviction* predictor.
@@ -391,14 +406,32 @@ beats both baselines. On AUC-ROC it doesn't.
   (user-rate baseline 66%).
 - **Users never seen in training** (21% of test tasks, 25 users): the user-rate baseline is blind there, GBT
   is *worse than random* (AUC-ROC 0.401), and priority-only is best (0.817), because for these users the
-  priority band is the main clue.
+  priority band is the main clue. *Possible follow-up (not built):* a fallback that uses the priority-only
+  score for users with no history.
+- **Suspected cause of GBT's inflated probabilities:** during training each task's user rate leaves out its
+  own outcome (leave-one-out), but at test time the full rate is used, so the model sees slightly different
+  values than it learned from. Training also has more failures (11%) than the test period (8%).
+  We haven't changed this; it's listed for the analysis.
 - GBT results used to shift by about 0.02 between runs just because of row order. Since issue 3, training
   rows are put in a fixed order, so the same data always gives the same model.
 
-**Cost** (`runs/2026-12-02_2027_after_issue1_retries/cost_summary.json`, with our assumptions)
+**Cost** (`runs/2026-12-03_0238_after_issue7_validation_cost/cost_summary.json` and `sensitivity.csv`, with our assumptions)
 - In the test window, about **11%** of all compute was wasted on tasks that failed or were evicted.
-- At the best threshold (0.16) we flag 10.7% of tasks, catching 55% of the bad ones (precision 43%),
-  and save about **31% of the waste**, net of overhead.
+- **The earlier "31% of waste saved" was optimistic.** It picked the threshold on the test set itself. Picked
+  honestly on the validation period, the threshold is 0.04, which flags 99.7% of tasks and saves only
+  **4.6%** of test waste. The best possible threshold on test would save 30.6%, but we couldn't have known
+  it in advance.
+- **Why:** the validation period (about 1.5 hours) is unusual. Three jobs hold 92% of its bad tasks and 43% of
+  its compute is wasted (test: 11%), so on validation "flag almost everything" is the best policy. On the
+  calmer test period it barely pays. More data (issue 10) should give a more representative validation period.
+- **Sensitivity:** with the threshold chosen on validation, test savings range from **−96% to +57%** of waste
+  depending on recovery and overhead. Savings are positive only when overhead is low (2%) or recovery is
+  high (75%) with 5% overhead.
+- **Calibration** makes GBT's probabilities honest (Brier 0.070, better than guessing the average: 0.075), but
+  costs ranking quality (AUC-PR 0.410 → 0.338), because the calibration learned on validation squeezes
+  GBT's scores into 7 distinct values.
+- Net savings **as a share of waste** don't depend on the price or the cores-per-machine assumption (every
+  dollar figure scales by the same constant). Checked: 64 cores at $0.11 gives the same threshold and share.
 
 ---
 
@@ -413,9 +446,9 @@ beats both baselines. On AUC-ROC it doesn't.
 | 3 | Split results by fail kind (EVICT / FAIL / BOTH) and priority band; "priority only" baseline | ✅ done |
 | 4b | Flag "crash-looping" jobs and report results with and without them | ✅ done |
 | 5 | Report results on brand-new jobs only (jobs never seen in training) | ✅ done |
-| 6 | More metrics: precision at top 5% / 10%, Brier score, calibration table and chart; new-users-only results | ✅ done, waiting for review |
-| 7 | Clearer cost model and a sensitivity table (recovery × overhead) | ⏳ next |
-| 8 | Use *actual* CPU usage (task_usage table) instead of *requested* CPU | ⏳ |
+| 6 | More metrics: precision at top 5% / 10%, Brier score, calibration table and chart; new-users-only results | ✅ done |
+| 7 | Validation period for threshold and calibration; isotonic calibration; sensitivity table | ✅ done, waiting for review |
+| 8 | Use *actual* CPU usage (task_usage table) instead of *requested* CPU | ⏳ next |
 | 9 | Drop tasks submitted in the last hours of the window (they haven't had time to fail) | ⏳ |
 | 10 | Scaling test on 10 / 25 / 50 / 100 parts | ⏳ |
 | – | Update charts and dashboard; label the stream as a replay; Kafka test | ⏳ |
@@ -481,7 +514,7 @@ With KILL counted, 27% of tasks become "bad" and KILL alone is about two-thirds 
 
 **Are the dollar amounts real?** No. The trace has no prices, and CPU is given as a fraction of the
 biggest machine. The dollars depend on our stated assumptions. The share of waste saved is the more
-robust number.
+robust number: it doesn't depend on price or cores per machine at all, only on recovery and overhead.
 
 **Why only 10 of 500 parts?** It runs in about a minute on a laptop, which is good for development. Issue 10
 measures how the run time grows with more parts, and we'll use more data for the final numbers.
@@ -524,9 +557,13 @@ results_synthetic_example/, figures_example/   examples from fake data, kept for
 
 ### Design choices (say these in the talk)
 - Features use only what is known at submit time, from the task's **first** submit. Nothing from what happens after.
-- Split by time (train on the earlier 70%, test on the later 30%), not randomly.
+- Split by time (train on the earlier 70%, test on the later 30%), not randomly. The last 15% of the training
+  period is a validation set for the threshold and the calibration; the test set is never used for a choice.
+- Models are trained once, on the first 85% of the training period, and not retrained on the full training
+  period. Retraining would mean the threshold and calibration were fit on a different model than the one tested.
 - The user failure rate is smoothed and computed leave-one-out on train rows, so the model never sees its own label.
-- No class weights, so probabilities stay calibrated and the cost model can choose the threshold.
+- No class weights. GBT's probabilities still come out inflated, so they're recalibrated with isotonic
+  regression fit on validation; both versions are reported side by side.
 - Every attempt counts: each SCHEDULE is paired with the next ending event, and waste is summed over all
   attempts ending in EVICT or FAIL. An independent pandas check matched Spark on all 237,860 tasks.
 - Tasks that already existed at trace start (time 0) are excluded: their real submit time is unknown.
@@ -536,7 +573,7 @@ results_synthetic_example/, figures_example/   examples from fake data, kept for
   built-in evaluator bins scores, and with heavily tied GBT scores it gave 0.733 and 0.671 for the same
   predictions.
 - Dollar figures depend on stated assumptions (cores per CPU unit, price, recovery rate, overhead). They are
-  scenario numbers.
+  scenario numbers. Savings as a share of waste don't depend on price or cores per unit.
 
 ### Running on a real cluster
 `spark-submit --master yarn src/build_tasks.py --run <run> --events "hdfs:///..."`, and the same for

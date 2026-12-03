@@ -9,6 +9,7 @@ import argparse, json, os, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import pandas as pd
 from pyspark.ml import PipelineModel
+from pyspark.ml.regression import IsotonicRegressionModel
 from pyspark.ml.functions import vector_to_array
 from pyspark.sql import functions as F
 from common import EVENT_DDL, EVENT_SCHEMA, get_spark, latest_run, run_paths
@@ -21,6 +22,8 @@ def main(a):
     print(f"scoring with run {run}")
     spark = get_spark("burnrate-stream", "2g", 4)
     model = PipelineModel.load(P["model"])
+    # Runs from issue 7 on have an isotonic calibrator, and their threshold is on the calibrated scale.
+    calibrator = IsotonicRegressionModel.load(P["calibrator"]) if os.path.exists(P["calibrator"]) else None
     rates = spark.read.parquet(P["rates"])
     thr = json.load(open(P["cost_summary"]))["best_threshold"] if os.path.exists(P["cost_summary"]) else 0.5
     glob = rates.agg(F.avg("user_fail_rate")).first()[0]
@@ -36,8 +39,12 @@ def main(a):
     subs = raw.filter(F.col("event_type") == 0).withColumnRenamed("time", "submit_time")
     subs = subs.join(F.broadcast(rates), "user", "left").fillna({"user_fail_rate": glob})
     scored = (model.transform(add_submit_features(subs))
-              .withColumn("risk", vector_to_array("probability")[1])
-              .withColumn("flag", F.col("risk") >= thr))
+              .withColumn("prob", vector_to_array("probability")[1]))
+    if calibrator is not None:
+        scored = calibrator.setFeaturesCol("prob").setPredictionCol("risk").transform(scored)
+    else:
+        scored = scored.withColumn("risk", F.col("prob"))
+    scored = scored.withColumn("flag", F.col("risk") >= thr)
 
     log = os.path.join(P["dir"], "stream_log.csv")
     top_csv = os.path.join(P["dir"], "stream_top.csv")
