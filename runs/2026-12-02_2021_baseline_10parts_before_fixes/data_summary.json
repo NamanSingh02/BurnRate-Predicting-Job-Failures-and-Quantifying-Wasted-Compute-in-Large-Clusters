@@ -1,0 +1,24 @@
+{
+  "events_total": 1827856,
+  "events_by_type": {
+    "5": 122562,
+    "1": 639729,
+    "3": 13267,
+    "4": 230982,
+    "2": 145550,
+    "0": 675721,
+    "8": 43,
+    "7": 2
+  },
+  "events_time0": 277321,
+  "events_after_end": 0,
+  "window_hours": 13.919977535833333,
+  "tasks": 233049,
+  "label_counts": {
+    "EVICT": 13642,
+    "FINISH": 218665,
+    "FAIL": 742
+  },
+  "label_rate": 0.06172092564224691,
+  "build_seconds": 16.0
+}

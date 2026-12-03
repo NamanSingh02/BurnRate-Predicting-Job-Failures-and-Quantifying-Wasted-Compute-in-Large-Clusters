@@ -1,0 +1,34 @@
+diff --git a/src/train.py b/src/train.py
+index 897bedf..19e35f1 100644
+--- a/src/train.py
++++ b/src/train.py
+@@ -48,6 +48,10 @@ def main(a):
+     prio_rates = (train.groupBy("priority").agg(F.count("*").alias("n"), F.sum("label").alias("f"))
+                   .select("priority", ((F.col("f") + m * glob) / (F.col("n") + m)).alias("prio_fail_rate")))
+     te = te.join(F.broadcast(prio_rates), "priority", "left").fillna({"prio_fail_rate": glob})
++    # Job leakage check: tasks of the same job are very alike, and a job can span the split time.
++    # job_in_train = 1 if any task of this job is in the training set; 0 = a job the model never saw.
++    train_jobs = train.select("job_id").distinct().withColumn("job_in_train", F.lit(1))
++    te = te.join(train_jobs, "job_id", "left").fillna({"job_in_train": 0})
+     tr, te = add_submit_features(tr), add_submit_features(te)
+     # Fixed row order for training. GBT picks split points from a sample of rows, so its result depends
+     # on how rows are ordered and partitioned. Without this, the same data gave GBT AUC-ROC 0.742 in one
+@@ -80,7 +84,7 @@ def main(a):
+ 
+     p.select("task_id", "job_id", "user", "submit_time", "label", "fail_kind", "priority", "priority_band",
+              "sched_class", "cpu_req", "ram_req", "runtime_sec", "wasted_runtime_sec", "n_attempts",
+-             "n_evicts", "n_fails", "n_kills", "crashloop_job",
++             "n_evicts", "n_fails", "n_kills", "crashloop_job", "job_in_train",
+              "user_fail_rate", "prio_fail_rate", "lr_prob", "prob"
+              ).write.mode("overwrite").parquet(P["preds"])
+     # All metrics are computed from the saved predictions, so later analysis reads the same numbers.
+@@ -117,7 +121,8 @@ def evaluate(preds):
+         b: {m: ranking_metrics(preds.filter(F.col("priority_band") == b), c) for m, c in MODELS.items()}
+         for b in sorted(bands)}
+     # Test subsets: same models, fewer tasks.
+-    subsets = {"no_crashloop": F.col("crashloop_job") == 0}
++    subsets = {"no_crashloop": F.col("crashloop_job") == 0,
++               "new_jobs_only": F.col("job_in_train") == 0}
+     out["subsets"] = {name: {m: ranking_metrics(preds.filter(cond), c) for m, c in MODELS.items()}
+                       for name, cond in subsets.items()}
+     return out

@@ -1,0 +1,161 @@
+diff --git a/src/common.py b/src/common.py
+index 746ab33..af16ab2 100644
+--- a/src/common.py
++++ b/src/common.py
+@@ -75,7 +75,7 @@ def run_paths(run):
+             "model": os.path.join(p, "model_gbt"), "rates": os.path.join(p, "user_rates"),
+             "config": os.path.join(d, "config.json"), "data_summary": os.path.join(d, "data_summary.json"),
+             "metrics": os.path.join(d, "metrics.json"), "cost_summary": os.path.join(d, "cost_summary.json"),
+-            "cost_curve": os.path.join(d, "cost_curve.csv")}
++            "cost_curve": os.path.join(d, "cost_curve.csv"), "calibration": os.path.join(d, "calibration.csv")}
+ 
+ 
+ def list_runs():
+diff --git a/src/make_figures.py b/src/make_figures.py
+index ea8d953..ec0932b 100644
+--- a/src/make_figures.py
++++ b/src/make_figures.py
+@@ -90,3 +90,24 @@ ax.bar(k.index, k.values, color=[C["red"], C["amber"]][:len(k)])
+ ax.set_title(f"Wasted compute by cause ({summ['wasted_share_of_compute']:.0%} of all compute)"); ax.set_ylabel("USD in test window")
+ save("06_waste_by_cause")
+ print("wrote", sorted(os.listdir(P["figures"])))
++
++# 7. calibration: does "30% risk" mean about 30% of such tasks go bad?
++MIN_BIN = 30
++if os.path.exists(P["calibration"]):
++    cal = pd.read_csv(P["calibration"])
++    names = {"baseline_user_rate": ("User-rate baseline", C["amber"]), "baseline_priority": ("Priority-only", C["violet"]),
++             "logistic_regression": ("Logistic regression", C["blue"]), "gbt": ("Gradient-boosted trees", C["green"])}
++    fig, ax = plt.subplots(2, 1, figsize=(8, 7), gridspec_kw={"height_ratios": [3, 1.2]}, sharex=True)
++    ax[0].plot([0, 1], [0, 1], color=FG, ls=":", lw=1, label="perfectly calibrated")
++    for m, (label, col) in names.items():
++        g = cal[(cal.model == m) & (cal.n >= MIN_BIN)]      # tiny bins only add noise; the csv keeps them all
++        ax[0].plot(g.mean_pred, g.observed_rate, marker="o", color=col, lw=2, label=label)
++    ax[0].set_ylabel("observed bad rate")
++    ax[0].set_title(f"Calibration on the test set (10 equal-width bins, bins with < {MIN_BIN} tasks hidden)", fontsize=11)
++    ax[0].legend(fontsize=9)
++    g = cal[cal.model == "gbt"]
++    ax[1].bar(g.lower + 0.05, g.n, width=0.09, color=C["green"])
++    ax[1].set_yscale("log"); ax[1].set_ylabel("GBT tasks\nper bin (log)"); ax[1].set_xlabel("predicted probability")
++    ax[1].set_xlim(0, 1)
++    save("07_calibration")
++    print("wrote", sorted(os.listdir(P["figures"])))
+diff --git a/src/metrics.py b/src/metrics.py
+index dfe6416..1277f29 100644
+--- a/src/metrics.py
++++ b/src/metrics.py
+@@ -37,3 +37,37 @@ def ranking_metrics(df, score, label="label"):
+     return {"auc_roc": r.roc_num / (P * N) if P and N else None,
+             "auc_pr": r.ap_num / P if P else None,
+             "n": int(P + N), "positives": int(P)}
++
++
++def precision_at_top(table, frac, total):
++    """Share of positives among the top `frac` of tasks by score. A tie group that straddles the cut
++    is counted in proportion, so the result does not depend on row order."""
++    k = frac * total
++    g = table.filter(F.col("cum_n") >= k).orderBy(F.desc("s")).first()
++    if g is None or k == 0:
++        return None
++    before_n, before_pos = g.cum_n - g.n, g.cum_pos - g.pos
++    return (before_pos + g.pos * (k - before_n) / g.n) / k
++
++
++def binary_metrics(df, score, label="label"):
++    """Ranking metrics plus precision at the top 5% / 10% and the Brier score."""
++    out = ranking_metrics(df, score, label)
++    if not out["n"]:
++        return {**out, "precision_at_5pct": None, "precision_at_10pct": None, "brier": None}
++    t = score_table(df, score, label).cache()
++    out["precision_at_5pct"] = precision_at_top(t, 0.05, out["n"])
++    out["precision_at_10pct"] = precision_at_top(t, 0.10, out["n"])
++    t.unpersist()
++    out["brier"] = df.agg(F.avg((F.col(score) - F.col(label)) ** 2)).first()[0]
++    return out
++
++
++def calibration_table(df, score, bins=10, label="label"):
++    """Equal-width probability bins: tasks, mean predicted probability, observed bad rate."""
++    b = F.least(F.floor(F.col(score) * bins), F.lit(bins - 1)).cast("int")
++    rows = (df.groupBy(b.alias("bin"))
++            .agg(F.count("*").alias("n"), F.avg(score).alias("mean_pred"), F.avg(label).alias("observed_rate"))
++            .orderBy("bin").collect())
++    return [{"bin": r.bin, "lower": r.bin / bins, "upper": (r.bin + 1) / bins, "n": r.n,
++             "mean_pred": r.mean_pred, "observed_rate": r.observed_rate} for r in rows]
+diff --git a/src/train.py b/src/train.py
+index 19e35f1..8773cb7 100644
+--- a/src/train.py
++++ b/src/train.py
+@@ -15,7 +15,8 @@ from pyspark.ml.functions import vector_to_array
+ from pyspark.sql import functions as F
+ from common import FEATURES, get_spark, record_step, run_paths, write_json
+ from features import add_submit_features
+-from metrics import SCORE_DECIMALS, ranking_metrics
++import pandas as pd
++from metrics import SCORE_DECIMALS, binary_metrics, calibration_table
+ 
+ 
+ def main(a):
+@@ -52,6 +53,9 @@ def main(a):
+     # job_in_train = 1 if any task of this job is in the training set; 0 = a job the model never saw.
+     train_jobs = train.select("job_id").distinct().withColumn("job_in_train", F.lit(1))
+     te = te.join(train_jobs, "job_id", "left").fillna({"job_in_train": 0})
++    # Same for users: user_in_train = 0 means the user-rate feature is just the global default.
++    train_users = train.select("user").distinct().withColumn("user_in_train", F.lit(1))
++    te = te.join(F.broadcast(train_users), "user", "left").fillna({"user_in_train": 0})
+     tr, te = add_submit_features(tr), add_submit_features(te)
+     # Fixed row order for training. GBT picks split points from a sample of rows, so its result depends
+     # on how rows are ordered and partitioned. Without this, the same data gave GBT AUC-ROC 0.742 in one
+@@ -84,13 +88,15 @@ def main(a):
+ 
+     p.select("task_id", "job_id", "user", "submit_time", "label", "fail_kind", "priority", "priority_band",
+              "sched_class", "cpu_req", "ram_req", "runtime_sec", "wasted_runtime_sec", "n_attempts",
+-             "n_evicts", "n_fails", "n_kills", "crashloop_job", "job_in_train",
++             "n_evicts", "n_fails", "n_kills", "crashloop_job", "job_in_train", "user_in_train",
+              "user_fail_rate", "prio_fail_rate", "lr_prob", "prob"
+              ).write.mode("overwrite").parquet(P["preds"])
+     # All metrics are computed from the saved predictions, so later analysis reads the same numbers.
+     preds = spark.read.parquet(P["preds"]).cache()
+     metrics["excluded_crashloop"] = a.exclude_crashloop
+     metrics.update(evaluate(preds))
++    cal = [{"model": m, **row} for m, c in MODELS.items() for row in calibration_table(preds, c)]
++    pd.DataFrame(cal).to_csv(P["calibration"], index=False)
+     gbt_model.write().overwrite().save(P["model"])
+     rates.write.mode("overwrite").parquet(P["rates"])
+     metrics["global_rate_train"] = glob
+@@ -99,6 +105,10 @@ def main(a):
+     print(f"train {metrics['n_train']:,} (pos {metrics['train_pos_rate']:.3f})   "
+           f"test {metrics['n_test']:,} (pos {metrics['test_pos_rate']:.3f})")
+     print_table("all test tasks", {"all": {k: metrics[k] for k in MODELS}})
++    print(f"\n  model                 P@5%    P@10%   Brier   (base rate {metrics['test_pos_rate']:.3f})")
++    for k in MODELS:
++        r = metrics[k]
++        print(f"  {k:20s}  {fmt(r['precision_at_5pct'])}   {fmt(r['precision_at_10pct'])}   {fmt(r['brier'])}")
+     print_table("by fail kind (that kind vs FINISH)", metrics["by_fail_kind"])
+     print_table("by priority band", metrics["by_priority_band"])
+     print_table("test subsets", metrics["subsets"])
+@@ -111,19 +121,20 @@ MODELS = {"baseline_user_rate": "user_fail_rate", "baseline_priority": "prio_fai
+ 
+ 
+ def evaluate(preds):
+-    out = {k: ranking_metrics(preds, c) for k, c in MODELS.items()}
++    out = {k: binary_metrics(preds, c) for k, c in MODELS.items()}
+     kinds = [r.fail_kind for r in preds.select("fail_kind").distinct().collect() if r.fail_kind != "FINISH"]
+     out["by_fail_kind"] = {
+-        k: {m: ranking_metrics(preds.filter(F.col("fail_kind").isin(k, "FINISH")), c) for m, c in MODELS.items()}
++        k: {m: binary_metrics(preds.filter(F.col("fail_kind").isin(k, "FINISH")), c) for m, c in MODELS.items()}
+         for k in sorted(kinds)}
+     bands = [r.priority_band for r in preds.select("priority_band").distinct().collect()]
+     out["by_priority_band"] = {
+-        b: {m: ranking_metrics(preds.filter(F.col("priority_band") == b), c) for m, c in MODELS.items()}
++        b: {m: binary_metrics(preds.filter(F.col("priority_band") == b), c) for m, c in MODELS.items()}
+         for b in sorted(bands)}
+     # Test subsets: same models, fewer tasks.
+     subsets = {"no_crashloop": F.col("crashloop_job") == 0,
+-               "new_jobs_only": F.col("job_in_train") == 0}
+-    out["subsets"] = {name: {m: ranking_metrics(preds.filter(cond), c) for m, c in MODELS.items()}
++               "new_jobs_only": F.col("job_in_train") == 0,
++               "new_users_only": F.col("user_in_train") == 0}
++    out["subsets"] = {name: {m: binary_metrics(preds.filter(cond), c) for m, c in MODELS.items()}
+                       for name, cond in subsets.items()}
+     return out
