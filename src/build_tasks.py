@@ -113,11 +113,16 @@ def main(a):
                  F.col("s.user").alias("user"), F.col("s.sched_class").alias("sched_class"),
                  F.col("s.priority").alias("priority"), F.col("s.cpu_req").alias("cpu_req"),
                  F.col("s.ram_req").alias("ram_req"), F.col("s.disk_req").alias("disk_req"), "label")
-         # Interim kind (EVICT wins if both happened); issue 3 splits out BOTH.
-         .withColumn("fail_kind", F.when(F.col("n_evicts") > 0, "EVICT")
+         # What went wrong: EVICT only, FAIL only, BOTH, or FINISH (nothing).
+         .withColumn("fail_kind", F.when((F.col("n_evicts") > 0) & (F.col("n_fails") > 0), "BOTH")
+                     .when(F.col("n_evicts") > 0, "EVICT")
                      .when(F.col("n_fails") > 0, "FAIL")
                      .when(F.col("label") == 1, "KILL")          # only possible with --include_kill
                      .otherwise("FINISH"))
+         # Priority bands from the trace documentation: 0-1 "free", 9-11 "production", 2-8 in between.
+         .withColumn("priority_band", F.when(F.col("priority").isNull(), "unknown")
+                     .when(F.col("priority") <= 1, "free")
+                     .when(F.col("priority") <= 8, "middle").otherwise("production"))
          # Kept for cost.py: runtime_sec = compute used across all attempts.
          .withColumn("runtime_sec", F.col("total_runtime_sec")))
 

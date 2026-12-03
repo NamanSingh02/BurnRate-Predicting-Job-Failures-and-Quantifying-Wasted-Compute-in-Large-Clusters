@@ -1,0 +1,141 @@
+diff --git a/src/build_tasks.py b/src/build_tasks.py
+index 4028105..34dbf3f 100644
+--- a/src/build_tasks.py
++++ b/src/build_tasks.py
+@@ -113,11 +113,16 @@ def main(a):
+                  F.col("s.user").alias("user"), F.col("s.sched_class").alias("sched_class"),
+                  F.col("s.priority").alias("priority"), F.col("s.cpu_req").alias("cpu_req"),
+                  F.col("s.ram_req").alias("ram_req"), F.col("s.disk_req").alias("disk_req"), "label")
+-         # Interim kind (EVICT wins if both happened); issue 3 splits out BOTH.
+-         .withColumn("fail_kind", F.when(F.col("n_evicts") > 0, "EVICT")
++         # What went wrong: EVICT only, FAIL only, BOTH, or FINISH (nothing).
++         .withColumn("fail_kind", F.when((F.col("n_evicts") > 0) & (F.col("n_fails") > 0), "BOTH")
++                     .when(F.col("n_evicts") > 0, "EVICT")
+                      .when(F.col("n_fails") > 0, "FAIL")
+                      .when(F.col("label") == 1, "KILL")          # only possible with --include_kill
+                      .otherwise("FINISH"))
++         # Priority bands from the trace documentation: 0-1 "free", 9-11 "production", 2-8 in between.
++         .withColumn("priority_band", F.when(F.col("priority").isNull(), "unknown")
++                     .when(F.col("priority") <= 1, "free")
++                     .when(F.col("priority") <= 8, "middle").otherwise("production"))
+          # Kept for cost.py: runtime_sec = compute used across all attempts.
+          .withColumn("runtime_sec", F.col("total_runtime_sec")))
+ 
+diff --git a/src/train.py b/src/train.py
+index 86543fe..05e55d6 100644
+--- a/src/train.py
++++ b/src/train.py
+@@ -1,4 +1,10 @@
+-"""Time-based split, leakage-safe user feature, baseline vs logistic regression vs GBT."""
++"""Time-based split, leakage-safe user feature, two baselines vs logistic regression vs GBT.
++
++Baselines (no model, one number per task, learned from the training period only):
++  baseline_user_rate : the user's smoothed failure rate
++  baseline_priority  : the smoothed failure rate of the task's priority level ("just read priority")
++Every model is scored on the whole test set, per fail kind (that kind vs FINISH), and per priority band.
++"""
+ import argparse, json
+ from pyspark.ml import Pipeline
+ from pyspark.ml.classification import GBTClassifier, LogisticRegression
+@@ -32,7 +38,15 @@ def main(a):
+           .withColumn("user_fail_rate",
+                       (F.col("f") - F.col("label") + m * glob) / (F.col("n") - 1 + m)))
+     te = test.join(F.broadcast(rates), "user", "left").fillna({"user_fail_rate": glob})
++    # Priority-only baseline: failure rate of each priority level in train (smoothed like the user rate).
++    prio_rates = (train.groupBy("priority").agg(F.count("*").alias("n"), F.sum("label").alias("f"))
++                  .select("priority", ((F.col("f") + m * glob) / (F.col("n") + m)).alias("prio_fail_rate")))
++    te = te.join(F.broadcast(prio_rates), "priority", "left").fillna({"prio_fail_rate": glob})
+     tr, te = add_submit_features(tr), add_submit_features(te)
++    # Fixed row order for training. GBT picks split points from a sample of rows, so its result depends
++    # on how rows are ordered and partitioned. Without this, the same data gave GBT AUC-ROC 0.742 in one
++    # run and 0.763 in another, just because Spark planned upstream steps differently.
++    tr = tr.repartition(a.partitions, "task_id").sortWithinPartitions("task_id").cache()
+ 
+     pos = tr.agg(F.avg("label")).first()[0]
+     # No class weights on purpose: keeps probabilities calibrated so cost.py can pick the threshold.
+@@ -46,34 +60,70 @@ def main(a):
+ 
+     metrics = {"n_train": tr.count(), "n_test": te.count(), "train_pos_rate": pos,
+                "test_pos_rate": te.agg(F.avg("label")).first()[0], "split_time_us": cut}
+-    metrics["baseline_user_rate"] = ranking_metrics(te, "user_fail_rate")
+ 
+     prob1 = F.round(vector_to_array("probability")[1], SCORE_DECIMALS)
+     lr_model = lr_pipe.fit(tr)
+     lr_p = lr_model.transform(te).select("task_id", prob1.alias("lr_prob"))
+-    metrics["logistic_regression"] = ranking_metrics(lr_p.join(te.select("task_id", "label"), "task_id"), "lr_prob")
+ 
+     gbt_model = gbt_pipe.fit(tr)
+     p = gbt_model.transform(te).withColumn("prob", prob1).join(lr_p, "task_id")
+-    metrics["gbt"] = ranking_metrics(p, "prob")
+ 
+     imp = gbt_model.stages[-1].featureImportances.toArray()
+     fi = sorted(zip(FEATURES, imp), key=lambda x: -x[1])
+     metrics["gbt_feature_importance"] = {k: float(v) for k, v in fi}
+ 
+-    preds = p.select("task_id", "job_id", "label", "fail_kind", "cpu_req", "runtime_sec",
+-                     "wasted_runtime_sec", "n_attempts", "n_evicts", "n_fails", "priority",
+-                     "sched_class", "user_fail_rate", "prob", "lr_prob")
+-    preds.write.mode("overwrite").parquet(P["preds"])
++    p.select("task_id", "job_id", "user", "submit_time", "label", "fail_kind", "priority", "priority_band",
++             "sched_class", "cpu_req", "ram_req", "runtime_sec", "wasted_runtime_sec", "n_attempts",
++             "n_evicts", "n_fails", "n_kills", "user_fail_rate", "prio_fail_rate", "lr_prob", "prob"
++             ).write.mode("overwrite").parquet(P["preds"])
++    # All metrics are computed from the saved predictions, so later analysis reads the same numbers.
++    preds = spark.read.parquet(P["preds"]).cache()
++    metrics.update(evaluate(preds))
+     gbt_model.write().overwrite().save(P["model"])
+     rates.write.mode("overwrite").parquet(P["rates"])
+     metrics["global_rate_train"] = glob
+ 
+     write_json(metrics, P["metrics"])
+-    print(json.dumps({k: v for k, v in metrics.items() if k != "gbt_feature_importance"}, indent=2))
++    print(f"train {metrics['n_train']:,} (pos {metrics['train_pos_rate']:.3f})   "
++          f"test {metrics['n_test']:,} (pos {metrics['test_pos_rate']:.3f})")
++    print_table("all test tasks", {"all": {k: metrics[k] for k in MODELS}})
++    print_table("by fail kind (that kind vs FINISH)", metrics["by_fail_kind"])
++    print_table("by priority band", metrics["by_priority_band"])
+     print("feature importance:", [(k, round(v, 3)) for k, v in fi])
+ 
+ 
++# model name -> score column in the saved predictions
++MODELS = {"baseline_user_rate": "user_fail_rate", "baseline_priority": "prio_fail_rate",
++          "logistic_regression": "lr_prob", "gbt": "prob"}
++
++
++def evaluate(preds):
++    out = {k: ranking_metrics(preds, c) for k, c in MODELS.items()}
++    kinds = [r.fail_kind for r in preds.select("fail_kind").distinct().collect() if r.fail_kind != "FINISH"]
++    out["by_fail_kind"] = {
++        k: {m: ranking_metrics(preds.filter(F.col("fail_kind").isin(k, "FINISH")), c) for m, c in MODELS.items()}
++        for k in sorted(kinds)}
++    bands = [r.priority_band for r in preds.select("priority_band").distinct().collect()]
++    out["by_priority_band"] = {
++        b: {m: ranking_metrics(preds.filter(F.col("priority_band") == b), c) for m, c in MODELS.items()}
++        for b in sorted(bands)}
++    return out
++
++
++def print_table(title, groups):
++    print(f"\n{title}")
++    print(f"  {'group':12s} {'n':>8s} {'pos':>7s}  " + "  ".join(f"{m[:18]:>18s}" for m in MODELS))
++    for g, res in groups.items():
++        r0 = next(iter(res.values()))
++        cells = "  ".join(f"{fmt(r['auc_roc'])}/{fmt(r['auc_pr'])}".rjust(18) for r in res.values())
++        print(f"  {g:12s} {r0['n']:>8,} {r0['positives']:>7,}  {cells}")
++    print("  (each cell: AUC-ROC/AUC-PR)")
++
++
++def fmt(x):
++    return " n/a" if x is None else f"{x:.3f}"
++
++
+ if __name__ == "__main__":
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--run", required=True)
+@@ -81,5 +131,6 @@ if __name__ == "__main__":
+     ap.add_argument("--smooth", type=float, default=20.0)
+     ap.add_argument("--iters", type=int, default=60)
+     ap.add_argument("--depth", type=int, default=5)
++    ap.add_argument("--partitions", type=int, default=8, help="fixed partition count for training rows")
+     ap.add_argument("--mem", default="4g")
+     main(ap.parse_args())

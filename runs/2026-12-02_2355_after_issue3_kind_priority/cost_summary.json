@@ -1,0 +1,22 @@
+{
+  "assumptions": {
+    "cores_per_unit": 32.0,
+    "price_per_core_hour": 0.04,
+    "recovery": 0.5,
+    "false_alarm_overhead": 0.05
+  },
+  "test_window_total_compute_usd": 2589.146068824312,
+  "test_window_wasted_usd": 285.2404430593582,
+  "wasted_share_of_compute": 0.11016776785748558,
+  "wasted_usd_by_kind": {
+    "BOTH": 23.64856510268586,
+    "EVICT": 238.21438719720646,
+    "FAIL": 23.37749075946588
+  },
+  "best_threshold": 0.23,
+  "net_savings_usd_at_best": 88.73485475480477,
+  "net_savings_share_of_waste": 0.31108791517456436,
+  "precision_at_best": 0.4541625719500211,
+  "recall_at_best": 0.5530859976064284,
+  "flagged_share_at_best": 0.09955693460242918
+}

@@ -357,16 +357,26 @@ their restarts after eviction for brand-new submissions, and 99.9% of them were 
 easy to spot. After excluding them, the honest numbers are much lower. This is a good story for the
 presentation: it shows why we check our results.
 
-**Models** (`runs/2026-12-02_2027_after_issue1_retries/metrics.json`, test set of 71,547 tasks, 8.2% bad)
+**Models** (`runs/2026-12-02_2355_after_issue3_kind_priority/metrics.json`, test set of 71,547 tasks, 8.2% bad)
 
 | Model | AUC-ROC | AUC-PR | Meaning |
 |---|---|---|---|
 | User-rate baseline | 0.788 | 0.482 | "This user's tasks failed a lot before" is already a strong hint |
+| Priority-only baseline | 0.799 | 0.255 | Separates low-priority from the rest, but can't pick out *which* tasks |
 | Logistic regression | 0.794 | 0.351 | |
-| Gradient-boosted trees | 0.742 | **0.540** | Best at picking out the riskiest tasks, weaker at the low end |
+| Gradient-boosted trees | 0.766 | **0.547** | Best at picking out the riskiest tasks |
 
-A random guess would get AUC-PR ≈ 0.08, so all three are far better than chance. Whether GBT *really*
-beats the simple baseline is still open: issues 3, 5 and 6 will test it properly.
+A random guess would get AUC-PR ≈ 0.08. On AUC-PR (the metric that matters when bad tasks are rare), GBT
+beats both baselines. On AUC-ROC it doesn't.
+
+**What we can and can't predict** (same run, `by_fail_kind` and `by_priority_band` in `metrics.json`)
+- **Evictions are predictable** (GBT AUC-PR 0.600 vs 6.5% by chance). **Crashes (FAIL) are not**:
+  every model is close to random (AUC-ROC 0.44–0.56). In practice this is an *eviction* predictor.
+- **Low-priority ("free") tasks:** 28% are bad and the models do well (GBT AUC-PR 0.738).
+  **Middle-priority tasks:** only 2.6% are bad and every model is near random. Production: only 529 test
+  tasks, too few to judge.
+- GBT results used to shift by about 0.02 between runs just because of row order. Since issue 3, training
+  rows are put in a fixed order, so the same data always gives the same model.
 
 **Cost** (`runs/2026-12-02_2027_after_issue1_retries/cost_summary.json`, with our assumptions)
 - In the test window, about **11%** of all compute was wasted on tasks that failed or were evicted.
@@ -382,9 +392,9 @@ beats the simple baseline is still open: issues 3, 5 and 6 will test it properly
 | 0 | Real data downloaded and checked; first real run | ✅ done |
 | 4 | Every run saved in its own folder, with a run index and dashboard picker | ✅ done |
 | 1 | Count waste across all attempts (retries), exclude tasks that existed before the trace began | ✅ done |
-| 2 | Option to count KILL as "bad" (`--include_kill`), to report results both ways | ✅ done, waiting for review |
-| 3 | Split results by fail kind (EVICT / FAIL / BOTH) and priority band; "priority only" baseline | ⏳ next |
-| 4b | Flag "crash-looping" jobs and report results with and without them | ⏳ |
+| 2 | Option to count KILL as "bad" (`--include_kill`), to report results both ways | ✅ done |
+| 3 | Split results by fail kind (EVICT / FAIL / BOTH) and priority band; "priority only" baseline | ✅ done, waiting for review |
+| 4b | Flag "crash-looping" jobs and report results with and without them | ⏳ next |
 | 5 | Report results on brand-new jobs only (jobs never seen in training) | ⏳ |
 | 6 | More metrics: precision at top 5% / 10%, Brier score, calibration table and chart | ⏳ |
 | 7 | Clearer cost model and a sensitivity table (recovery × overhead) | ⏳ |
