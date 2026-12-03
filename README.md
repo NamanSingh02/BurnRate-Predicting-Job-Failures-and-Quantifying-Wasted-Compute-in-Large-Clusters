@@ -381,6 +381,9 @@ beats both baselines. On AUC-ROC it doesn't.
   user-rate baseline (0.483). The baseline and logistic regression barely move. A quick check that removed
   3,900 *random* bad tasks instead gave the same drop, so the cause is GBT's instability, not the crash-loop
   jobs themselves. Don't claim "GBT beats the baseline" without the stability check planned for the analysis.
+- **No job leakage.** 92% of test tasks come from jobs with no task in training, and every model scores
+  slightly *better* on them (GBT 0.795 / 0.576; `subsets.new_jobs_only` in
+  `runs/2026-12-03_0018_after_issue5_new_jobs/metrics.json`). The model isn't just recognising jobs it has seen.
 - GBT results used to shift by about 0.02 between runs just because of row order. Since issue 3, training
   rows are put in a fixed order, so the same data always gives the same model.
 
@@ -400,9 +403,9 @@ beats both baselines. On AUC-ROC it doesn't.
 | 1 | Count waste across all attempts (retries), exclude tasks that existed before the trace began | ✅ done |
 | 2 | Option to count KILL as "bad" (`--include_kill`), to report results both ways | ✅ done |
 | 3 | Split results by fail kind (EVICT / FAIL / BOTH) and priority band; "priority only" baseline | ✅ done |
-| 4b | Flag "crash-looping" jobs and report results with and without them | ✅ done, waiting for review |
-| 5 | Report results on brand-new jobs only (jobs never seen in training) | ⏳ next |
-| 6 | More metrics: precision at top 5% / 10%, Brier score, calibration table and chart | ⏳ |
+| 4b | Flag "crash-looping" jobs and report results with and without them | ✅ done |
+| 5 | Report results on brand-new jobs only (jobs never seen in training) | ✅ done, waiting for review |
+| 6 | More metrics: precision at top 5% / 10%, Brier score, calibration table and chart | ⏳ next |
 | 7 | Clearer cost model and a sensitivity table (recovery × overhead) | ⏳ |
 | 8 | Use *actual* CPU usage (task_usage table) instead of *requested* CPU | ⏳ |
 | 9 | Drop tasks submitted in the last hours of the window (they haven't had time to fail) | ⏳ |
