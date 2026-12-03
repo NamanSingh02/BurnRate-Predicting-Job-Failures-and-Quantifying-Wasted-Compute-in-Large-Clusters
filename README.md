@@ -263,6 +263,7 @@ RUN=my_first_try EVENTS="data/raw/real/task_events/*.csv.gz" ./run_all.sh
 ```bash
 NOTE="why I ran this" RUN=... EVENTS=... ./run_all.sh          # adds a note to the run's README
 COST_ARGS="--recovery 0.75" RUN=... EVENTS=... ./run_all.sh   # change a cost assumption
+BUILD_ARGS="--include_kill" RUN=... EVENTS=... ./run_all.sh   # also count KILL as "bad"
 ```
 
 **Synthetic test mode.** Running `./run_all.sh` with no `EVENTS` generates fake data and runs on it. It
@@ -380,9 +381,9 @@ beats the simple baseline is still open: issues 3, 5 and 6 will test it properly
 |---|---|---|
 | 0 | Real data downloaded and checked; first real run | ✅ done |
 | 4 | Every run saved in its own folder, with a run index and dashboard picker | ✅ done |
-| 1 | Count waste across all attempts (retries), exclude tasks that existed before the trace began | ✅ done, waiting for review |
-| 2 | Option to count KILL as "bad" (`--include_kill`), to report results both ways | ⏳ next |
-| 3 | Split results by fail kind (EVICT / FAIL / BOTH) and priority band; "priority only" baseline | ⏳ |
+| 1 | Count waste across all attempts (retries), exclude tasks that existed before the trace began | ✅ done |
+| 2 | Option to count KILL as "bad" (`--include_kill`), to report results both ways | ✅ done, waiting for review |
+| 3 | Split results by fail kind (EVICT / FAIL / BOTH) and priority band; "priority only" baseline | ⏳ next |
 | 4b | Flag "crash-looping" jobs and report results with and without them | ⏳ |
 | 5 | Report results on brand-new jobs only (jobs never seen in training) | ⏳ |
 | 6 | More metrics: precision at top 5% / 10%, Brier score, calibration table and chart | ⏳ |
@@ -447,7 +448,9 @@ and again. Knowing "who" is a big hint. The risk is that the model just memorise
 "new jobs only" test (issue 5) checks whether it still works on work it has never seen.
 
 **Why don't we count KILL as a failure?** A KILL is usually a person or a parent job deciding to stop,
-not the cluster misbehaving. Issue 2 adds an option to count it, so we can show both versions.
+not the cluster misbehaving. `BUILD_ARGS="--include_kill"` counts it, so we can show both versions.
+With KILL counted, 27% of tasks become "bad" and KILL alone is about two-thirds of the waste
+(`runs/2026-12-02_2340_after_issue2_include_kill`), so the definition matters a lot.
 
 **Are the dollar amounts real?** No. The trace has no prices, and CPU is given as a fraction of the
 biggest machine. The dollars depend on our stated assumptions. The share of waste saved is the more

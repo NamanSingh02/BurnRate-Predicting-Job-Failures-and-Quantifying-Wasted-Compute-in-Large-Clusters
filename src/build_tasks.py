@@ -6,8 +6,10 @@ task using a window ordered by time; one pair = one attempt. Per task we then su
   n_attempts, n_evicts, n_fails, n_kills, n_lost, total_runtime_sec,
   wasted_runtime_sec (runtime of attempts that ended in EVICT or FAIL).
 
-label = 1 if any attempt ended in EVICT or FAIL,
-        0 if the task's last event is FINISH and nothing was evicted or failed.
+label = 1 if any attempt ended in EVICT or FAIL (and KILL too with --include_kill),
+        0 if the task's last event is FINISH and nothing bad happened.
+By default KILL is not "bad": it is usually a user or parent-job decision. --include_kill counts it as
+bad (label and wasted runtime) so results can be reported both ways.
 Tasks with neither (still running or still pending at the end of the window, or ending in
 KILL/LOST without any EVICT/FAIL) have no usable label and are dropped; data_summary.json counts them.
 
@@ -28,6 +30,7 @@ def main(a):
     t0 = time.time()
     p = run_paths(a.run)
     record_step(a.run, "build_tasks", a)
+    bad_types = [EVICT, FAIL] + ([KILL] if a.include_kill else [])
     spark = get_spark("burnrate-build", a.mem)
     raw = spark.read.csv(a.events, schema=EVENT_SCHEMA)
 
@@ -64,7 +67,7 @@ def main(a):
     open_attempts = (paired.filter(F.col("next_type").isNull())          # still running at window end
                      .groupBy(*key).agg(F.lit(1).alias("has_open_attempt")))
 
-    wasted = F.col("end_type").isin(EVICT, FAIL)
+    wasted = F.col("end_type").isin(bad_types)
     att = attempts.groupBy(*key).agg(
         F.count("*").alias("n_attempts"),
         F.sum("runtime_sec").alias("total_runtime_sec"),
@@ -90,7 +93,8 @@ def main(a):
          .join(att, key, "left").join(open_attempts, key, "left")
          .fillna({"n_attempts": 0, "total_runtime_sec": 0.0, "wasted_runtime_sec": 0.0,
                   "has_open_attempt": 0}))
-    t = t.withColumn("label", F.when((F.col("n_evicts") + F.col("n_fails")) > 0, 1)
+    n_bad = F.col("n_evicts") + F.col("n_fails") + (F.col("n_kills") if a.include_kill else F.lit(0))
+    t = t.withColumn("label", F.when(n_bad > 0, 1)
                      .when(F.col("last_type") == FINISH, 0))     # null = no usable label
 
     n_seen = t.count()
@@ -111,7 +115,9 @@ def main(a):
                  F.col("s.ram_req").alias("ram_req"), F.col("s.disk_req").alias("disk_req"), "label")
          # Interim kind (EVICT wins if both happened); issue 3 splits out BOTH.
          .withColumn("fail_kind", F.when(F.col("n_evicts") > 0, "EVICT")
-                     .when(F.col("n_fails") > 0, "FAIL").otherwise("FINISH"))
+                     .when(F.col("n_fails") > 0, "FAIL")
+                     .when(F.col("label") == 1, "KILL")          # only possible with --include_kill
+                     .otherwise("FINISH"))
          # Kept for cost.py: runtime_sec = compute used across all attempts.
          .withColumn("runtime_sec", F.col("total_runtime_sec")))
 
@@ -123,11 +129,13 @@ def main(a):
     s = t.agg(F.sum("n_attempts").alias("attempts"), F.sum("total_runtime_sec").alias("rt"),
               F.sum("wasted_runtime_sec").alias("wrt"),
               # what the old code counted: only the final attempt, and only if it ended in EVICT/FAIL
-              F.sum(F.when(F.col("last_attempt_end_type").isin(EVICT, FAIL),
+              F.sum(F.when(F.col("last_attempt_end_type").isin(bad_types),
                            F.col("last_attempt_runtime_sec"))).alias("final_bad_rt"),
               F.sum((F.col("n_attempts") > 1).cast("int")).alias("multi")).first()
 
-    summary = {"events_total": ev_stats.events_total, "events_by_type": by_type,
+    summary = {"label_definition": "EVICT/FAIL/KILL" if a.include_kill else "EVICT/FAIL",
+               "include_kill": a.include_kill,
+               "events_total": ev_stats.events_total, "events_by_type": by_type,
                "events_time0": ev_stats.events_time0, "events_after_end": ev_stats.events_after_end,
                "window_hours": (ev_stats.t_max - ev_stats.t_min) / 3.6e9,
                "tasks_time0_excluded": time0_tasks.count(),
@@ -150,5 +158,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True)
     ap.add_argument("--events", default="data/raw/*.csv")
+    ap.add_argument("--include_kill", action="store_true",
+                    help="count KILL as bad (label 1, and its runtime as waste)")
     ap.add_argument("--mem", default="4g")
     main(ap.parse_args())

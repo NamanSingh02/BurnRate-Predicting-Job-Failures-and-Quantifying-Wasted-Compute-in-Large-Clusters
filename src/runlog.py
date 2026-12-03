@@ -68,7 +68,8 @@ def finish(a):
 
     row = {"run": a.run, "name": cfg.get("name"), "date": cfg.get("created"),
            "git_commit": (cfg.get("git_commit") or "")[:8], "git_dirty": cfg.get("git_dirty"),
-           "n_files": cfg.get("n_files"), "n_tasks": ds.get("tasks"), "label_rate": ds.get("label_rate")}
+           "n_files": cfg.get("n_files"), "label_definition": ds.get("label_definition", "EVICT/FAIL"),
+           "n_tasks": ds.get("tasks"), "label_rate": ds.get("label_rate")}
     for k in MODEL_KEYS:
         if k in m:
             row[f"{k}_auc_roc"] = m[k].get("auc_roc")
@@ -93,6 +94,7 @@ def finish(a):
     if ds:
         ev = ds.get("events_total")
         lines += ["## Data", ""] + ([f"- Events read: {ev:,}, window {ds.get('window_hours', 0):.1f} hours"] if ev else []) + [
+                  f"- Counted as bad: {ds.get('label_definition', 'EVICT/FAIL')}",
                   f"- Tasks: {ds.get('tasks', 0):,}, label rate {ds.get('label_rate', 0):.2%}",
                   f"- Label counts: {ds.get('label_counts')}", ""]
     if m:
