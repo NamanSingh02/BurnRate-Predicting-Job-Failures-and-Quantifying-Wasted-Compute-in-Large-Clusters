@@ -44,6 +44,13 @@ def init(a):
            "python": sys.version.split()[0], "pyspark": spark_version, "platform": platform.platform(),
            "java_home": os.environ.get("JAVA_HOME"), "steps": {}}
     write_json(cfg, p["config"])
+    if changed:
+        # Exact code used, relative to git_commit, so a run made from uncommitted code is reproducible.
+        diff = git("diff", "HEAD", "--", *CODE_PATHS) or ""
+        untracked = (git("ls-files", "--others", "--exclude-standard", "--", *CODE_PATHS) or "").split()
+        for f in untracked:
+            diff += f"\n\n# ===== untracked file: {f} =====\n" + open(f, errors="replace").read()
+        open(os.path.join(p["dir"], "code.diff"), "w").write(diff + "\n")
     print(f"run folder: {p['dir']}   (large files: {p['proc']})")
 
 

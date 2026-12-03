@@ -16,19 +16,21 @@ def main(a):
     P = run_paths(a.run)
     record_step(a.run, "cost", a)
     d = pd.read_parquet(P["preds"])
-    d["core_hours"] = d.cpu_req * a.cores_per_unit * d.runtime_sec / 3600.0
-    d["usd"] = d.core_hours * a.price
+    # runtime_sec = all attempts of the task; wasted_runtime_sec = attempts that ended in EVICT/FAIL.
+    usd_per_sec = d.cpu_req * a.cores_per_unit / 3600.0 * a.price
+    d["usd"] = usd_per_sec * d.runtime_sec
+    d["waste_usd"] = usd_per_sec * d.wasted_runtime_sec
     bad = d.label == 1
-    total_waste = d.loc[bad, "usd"].sum()
+    total_waste = d.waste_usd.sum()
     total_usd = d.usd.sum()
-    by_kind = d[bad].groupby("fail_kind").usd.sum().to_dict()
+    by_kind = d[bad].groupby("fail_kind").waste_usd.sum().to_dict()
 
     rows = []
     for t in np.round(np.arange(0.05, 0.96, 0.01), 2):
         f = d.prob >= t
         tp, fp = int((f & bad).sum()), int((f & ~bad).sum())
         fn = int((~f & bad).sum())
-        avoided = a.recovery * d.loc[f & bad, "usd"].sum()
+        avoided = a.recovery * d.loc[f, "waste_usd"].sum()
         overhead = a.fa_cost * d.loc[f, "usd"].sum()
         rows.append({"threshold": t, "flagged": int(f.sum()), "precision": tp / max(tp + fp, 1),
                      "recall": tp / max(tp + fn, 1), "avoided_usd": avoided,

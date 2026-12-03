@@ -1,13 +1,27 @@
 """task_events (one row per event) -> tasks table (one row per task) with a failure label.
 
-label = 1 if the task ended with EVICT or FAIL, 0 if FINISH. KILL and LOST are dropped
-(ambiguous: usually user or parent job decisions, not infrastructure failure).
+A task can run several times: SUBMIT -> SCHEDULE -> EVICT -> SUBMIT -> SCHEDULE -> FINISH.
+Each SCHEDULE is paired with the next ending event (EVICT, FAIL, FINISH, KILL, LOST) of the same
+task using a window ordered by time; one pair = one attempt. Per task we then sum:
+  n_attempts, n_evicts, n_fails, n_kills, n_lost, total_runtime_sec,
+  wasted_runtime_sec (runtime of attempts that ended in EVICT or FAIL).
+
+label = 1 if any attempt ended in EVICT or FAIL,
+        0 if the task's last event is FINISH and nothing was evicted or failed.
+Tasks with neither (still running or still pending at the end of the window, or ending in
+KILL/LOST without any EVICT/FAIL) have no usable label and are dropped; data_summary.json counts them.
+
+Features come from the task's FIRST submit only, so nothing after submission leaks in.
+Tasks that already existed when the trace began (any event at time 0) have no real submit time;
+they are excluded and counted.
 """
 import argparse, time
-from pyspark.sql import functions as F
+from pyspark.sql import Window, functions as F
 from common import EVENT_SCHEMA, get_spark, record_step, run_paths, write_json
 
 AFTER_END = 2 ** 62   # the trace uses 2^63-1 for "after the trace window"
+SUBMIT, SCHEDULE, EVICT, FAIL, FINISH, KILL, LOST = 0, 1, 2, 3, 4, 5, 6
+ENDINGS = [EVICT, FAIL, FINISH, KILL, LOST]
 
 
 def main(a):
@@ -24,52 +38,112 @@ def main(a):
                        F.max(F.when(F.col("time") < F.lit(AFTER_END), F.col("time"))).alias("t_max")).first()
     by_type = {str(r.event_type): r["count"] for r in raw.groupBy("event_type").count().collect()}
 
-    # time 0 = before trace window, 2^63-1 = after it. Both are unusable for runtimes.
-    ev = raw.filter((F.col("time") > 0) & (F.col("time") < F.lit(AFTER_END)))
+    key = ["job_id", "task_index"]
+    # Lifecycle events only (codes 7/8 are attribute updates). Events after the window are dropped,
+    # so a task whose ending falls after the window counts as "no ending".
+    ev = raw.filter(F.col("event_type").between(SUBMIT, LOST) & (F.col("time") < F.lit(AFTER_END)))
 
-    sub = F.col("event_type") == 0
-    sch = F.col("event_type") == 1
-    term = F.col("event_type").isin(2, 3, 4, 5, 6)
+    # Tasks already present at trace start: no real submit time, exclude whole task.
+    time0_tasks = ev.filter(F.col("time") == 0).select(*key).distinct()
+    ev = ev.join(time0_tasks, key, "left_anti")
 
-    g = ev.groupBy("job_id", "task_index").agg(
-        F.min(F.when(sub, F.struct("time", "user", "sched_class", "priority",
-                                   "cpu_req", "ram_req", "disk_req"))).alias("s"),
-        F.max(F.when(sch, F.col("time"))).alias("start_time"),
-        F.max(F.when(term, F.struct("time", "event_type"))).alias("e"),
-        F.sum(sub.cast("int")).alias("n_submits"),
-    ).filter(F.col("s").isNotNull() & F.col("e").isNotNull() & F.col("start_time").isNotNull())
+    # ---- attempts: each SCHEDULE paired with the next ending event of the same task ----
+    # Tie-break inside one microsecond: ending first, then SUBMIT, then SCHEDULE.
+    rank = (F.when(F.col("event_type").isin(ENDINGS), 0)
+            .when(F.col("event_type") == SUBMIT, 1).otherwise(2))
+    sched_end = ev.filter(F.col("event_type").isin([SCHEDULE] + ENDINGS)).withColumn("rk", rank)
+    w = Window.partitionBy(*key).orderBy("time", "rk")
+    paired = (sched_end
+              .withColumn("next_type", F.lead("event_type").over(w))
+              .withColumn("next_time", F.lead("time").over(w))
+              .filter(F.col("event_type") == SCHEDULE))
+    attempts = paired.filter(F.col("next_type").isin(ENDINGS)).select(
+        *key, F.col("time").alias("start"), F.col("next_time").alias("end"),
+        F.col("next_type").alias("end_type"),
+        ((F.col("next_time") - F.col("time")) / 1e6).alias("runtime_sec"))
+    open_attempts = (paired.filter(F.col("next_type").isNull())          # still running at window end
+                     .groupBy(*key).agg(F.lit(1).alias("has_open_attempt")))
 
-    t = g.select(
-        F.concat_ws("-", "job_id", "task_index").alias("task_id"),
-        "job_id", "task_index",
-        F.col("s.time").alias("submit_time"), "start_time", F.col("e.time").alias("end_time"),
-        F.col("e.event_type").alias("end_type"), "n_submits",
-        F.col("s.user").alias("user"), F.col("s.sched_class").alias("sched_class"),
-        F.col("s.priority").alias("priority"), F.col("s.cpu_req").alias("cpu_req"),
-        F.col("s.ram_req").alias("ram_req"), F.col("s.disk_req").alias("disk_req"))
+    wasted = F.col("end_type").isin(EVICT, FAIL)
+    att = attempts.groupBy(*key).agg(
+        F.count("*").alias("n_attempts"),
+        F.sum("runtime_sec").alias("total_runtime_sec"),
+        F.sum(F.when(wasted, F.col("runtime_sec")).otherwise(0.0)).alias("wasted_runtime_sec"),
+        F.max_by("runtime_sec", "end").alias("last_attempt_runtime_sec"),
+        F.max_by("end_type", "end").alias("last_attempt_end_type"))
 
-    t = (t.filter(F.col("end_type").isin(2, 3, 4))
-         .withColumn("label", F.col("end_type").isin(2, 3).cast("int"))
-         .withColumn("fail_kind", F.when(F.col("end_type") == 2, "EVICT")
-                     .when(F.col("end_type") == 3, "FAIL").otherwise("FINISH"))
-         .withColumn("runtime_sec", (F.col("end_time") - F.col("start_time")) / 1e6)
-         .filter(F.col("runtime_sec") > 0))
+    # ---- per-task event counts, first submit, last event ----
+    et = F.col("event_type")
+    sub_struct = F.struct("time", "user", "sched_class", "priority", "cpu_req", "ram_req", "disk_req")
+    per_task = ev.groupBy(*key).agg(
+        F.min(F.when(et == SUBMIT, sub_struct)).alias("s"),
+        F.sum((et == SUBMIT).cast("int")).alias("n_submits"),
+        # EVICT/FAIL/KILL counted over all events: a few happen while the task is still pending.
+        F.sum((et == EVICT).cast("int")).alias("n_evicts"),
+        F.sum((et == FAIL).cast("int")).alias("n_fails"),
+        F.sum((et == KILL).cast("int")).alias("n_kills"),
+        F.sum((et == LOST).cast("int")).alias("n_lost"),
+        F.max_by("event_type", F.struct("time", rank.alias("r"))).alias("last_type"),
+        F.max("time").alias("last_time"))
+
+    t = (per_task.filter(F.col("s").isNotNull())        # must have an in-window submit
+         .join(att, key, "left").join(open_attempts, key, "left")
+         .fillna({"n_attempts": 0, "total_runtime_sec": 0.0, "wasted_runtime_sec": 0.0,
+                  "has_open_attempt": 0}))
+    t = t.withColumn("label", F.when((F.col("n_evicts") + F.col("n_fails")) > 0, 1)
+                     .when(F.col("last_type") == FINISH, 0))     # null = no usable label
+
+    n_seen = t.count()
+    no_label = t.filter(F.col("label").isNull())
+    drop_counts = {"tasks_no_label_still_running": no_label.filter(F.col("has_open_attempt") == 1).count(),
+                   "tasks_no_label_ended_kill_or_lost": no_label.filter(F.col("last_type").isin(KILL, LOST)).count()}
+    # the rest: last event is a SUBMIT, i.e. waiting to be scheduled when the window ends
+    drop_counts["tasks_no_label_pending"] = no_label.count() - sum(drop_counts.values())
+
+    t = (t.filter(F.col("label").isNotNull())
+         .select(F.concat_ws("-", "job_id", "task_index").alias("task_id"), *key,
+                 F.col("s.time").alias("submit_time"), F.col("last_time").alias("end_time"),
+                 F.col("last_type").alias("end_type"), "n_submits", "n_attempts",
+                 "n_evicts", "n_fails", "n_kills", "n_lost", "has_open_attempt",
+                 "total_runtime_sec", "wasted_runtime_sec", "last_attempt_runtime_sec", "last_attempt_end_type",
+                 F.col("s.user").alias("user"), F.col("s.sched_class").alias("sched_class"),
+                 F.col("s.priority").alias("priority"), F.col("s.cpu_req").alias("cpu_req"),
+                 F.col("s.ram_req").alias("ram_req"), F.col("s.disk_req").alias("disk_req"), "label")
+         # Interim kind (EVICT wins if both happened); issue 3 splits out BOTH.
+         .withColumn("fail_kind", F.when(F.col("n_evicts") > 0, "EVICT")
+                     .when(F.col("n_fails") > 0, "FAIL").otherwise("FINISH"))
+         # Kept for cost.py: runtime_sec = compute used across all attempts.
+         .withColumn("runtime_sec", F.col("total_runtime_sec")))
 
     t.write.mode("overwrite").parquet(p["tasks"])
     t = spark.read.parquet(p["tasks"])
     n = t.count()
     kinds = {r.fail_kind: r["count"] for r in t.groupBy("fail_kind").count().collect()}
     pos = sum(v for k, v in kinds.items() if k != "FINISH")
+    s = t.agg(F.sum("n_attempts").alias("attempts"), F.sum("total_runtime_sec").alias("rt"),
+              F.sum("wasted_runtime_sec").alias("wrt"),
+              # what the old code counted: only the final attempt, and only if it ended in EVICT/FAIL
+              F.sum(F.when(F.col("last_attempt_end_type").isin(EVICT, FAIL),
+                           F.col("last_attempt_runtime_sec"))).alias("final_bad_rt"),
+              F.sum((F.col("n_attempts") > 1).cast("int")).alias("multi")).first()
 
     summary = {"events_total": ev_stats.events_total, "events_by_type": by_type,
                "events_time0": ev_stats.events_time0, "events_after_end": ev_stats.events_after_end,
                "window_hours": (ev_stats.t_max - ev_stats.t_min) / 3.6e9,
+               "tasks_time0_excluded": time0_tasks.count(),
+               "tasks_with_submit_in_window": n_seen, **drop_counts,
                "tasks": n, "label_counts": kinds, "label_rate": pos / n,
+               "attempts": s.attempts, "tasks_with_multiple_attempts": s.multi,
+               "runtime_hours_all_attempts": s.rt / 3600, "wasted_runtime_hours_all_attempts": s.wrt / 3600,
+               "wasted_runtime_hours_final_attempt_only": (s.final_bad_rt or 0) / 3600,
                "build_seconds": round(time.time() - t0, 1)}
     write_json(summary, p["data_summary"])
     print(f"tasks: {n:,}  failure/eviction rate: {pos / n:.2%}  labels: {kinds}")
     print(f"events: {ev_stats.events_total:,}  window: {summary['window_hours']:.1f} h  "
           f"build: {summary['build_seconds']} s")
+    print({k: summary[k] for k in ["tasks_time0_excluded", "tasks_with_submit_in_window", *drop_counts,
+                                   "attempts", "tasks_with_multiple_attempts",
+                                   "wasted_runtime_hours_all_attempts", "wasted_runtime_hours_final_attempt_only"]})
 
 
 if __name__ == "__main__":

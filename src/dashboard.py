@@ -55,7 +55,9 @@ if preds is None:
                "Showing saved summaries only; the cost what-if needs them.")
     st.stop()
 d = preds.copy()
-d["usd"] = d.cpu_req * cores * d.runtime_sec / 3600 * price
+usd_per_sec = d.cpu_req * cores / 3600 * price
+d["usd"] = usd_per_sec * d.runtime_sec                    # all attempts
+d["waste_usd"] = usd_per_sec * d.get("wasted_runtime_sec", d.runtime_sec.where(d.label == 1, 0.0))
 bad = d.label == 1
 
 tab1, tab2, tab3, tab4 = st.tabs(["Overview", "Model", "Cost what-if", "Live stream"])
@@ -64,8 +66,8 @@ with tab1:
     c = st.columns(4)
     c[0].metric("Tasks analysed", f"{ds.get('tasks', 0):,}")
     c[1].metric("Failure or eviction rate", f"{ds.get('label_rate', 0):.1%}")
-    c[2].metric("Compute wasted (test window)", f"${d.loc[bad, 'usd'].sum():,.0f}")
-    c[3].metric("Share of compute wasted", f"{d.loc[bad, 'usd'].sum() / d.usd.sum():.1%}")
+    c[2].metric("Compute wasted (test window)", f"${d.waste_usd.sum():,.0f}")
+    c[3].metric("Share of compute wasted", f"{d.waste_usd.sum() / d.usd.sum():.1%}")
     a, b = st.columns(2)
     for col, img in ((a, "01_failure_by_priority_class.png"), (b, "06_waste_by_cause.png")):
         if os.path.exists(f"{F}/{img}"):
@@ -87,7 +89,7 @@ with tab3:
     thr = st.slider("Flag a task when predicted failure probability is at least", 0.05, 0.95, 0.20, 0.01, key="thr")
     f = d.prob >= thr
     tp, fp, fn = (f & bad).sum(), (f & ~bad).sum(), (~f & bad).sum()
-    avoided = recovery * d.loc[f & bad, "usd"].sum()
+    avoided = recovery * d.loc[f, "waste_usd"].sum()
     cost = overhead * d.loc[f, "usd"].sum()
     c = st.columns(5)
     c[0].metric("Tasks flagged", f"{f.mean():.0%}")
@@ -100,7 +102,7 @@ with tab3:
     curve = []
     for t in ts:
         g = d.prob >= t
-        av = recovery * d.loc[g & bad, "usd"].sum()
+        av = recovery * d.loc[g, "waste_usd"].sum()
         oc = overhead * d.loc[g, "usd"].sum()
         curve.append({"threshold": t, "avoided waste": av, "overhead": oc, "net savings": av - oc})
     curve = pd.DataFrame(curve).set_index("threshold")

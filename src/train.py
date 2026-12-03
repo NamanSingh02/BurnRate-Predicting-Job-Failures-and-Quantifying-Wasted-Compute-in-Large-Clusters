@@ -61,7 +61,8 @@ def main(a):
     fi = sorted(zip(FEATURES, imp), key=lambda x: -x[1])
     metrics["gbt_feature_importance"] = {k: float(v) for k, v in fi}
 
-    preds = p.select("task_id", "label", "fail_kind", "cpu_req", "runtime_sec", "priority",
+    preds = p.select("task_id", "job_id", "label", "fail_kind", "cpu_req", "runtime_sec",
+                     "wasted_runtime_sec", "n_attempts", "n_evicts", "n_fails", "priority",
                      "sched_class", "user_fail_rate", "prob", "lr_prob")
     preds.write.mode("overwrite").parquet(P["preds"])
     gbt_model.write().overwrite().save(P["model"])
