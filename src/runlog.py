@@ -78,6 +78,7 @@ def finish(a):
     row["best_threshold"] = cs.get("best_threshold")
     row["savings_share"] = cs.get("net_savings_share_of_waste")
     row["threshold_chosen_on"] = cs.get("threshold_chosen_on", "test")
+    row["cpu_source"] = cs.get("cpu_source", "requested")
     main = cs.get("by_model", {}).get(cs.get("model"), {})
     row["savings_share_test_tuned"] = main.get("test_tuned", {}).get("net_savings_share_of_waste")
 

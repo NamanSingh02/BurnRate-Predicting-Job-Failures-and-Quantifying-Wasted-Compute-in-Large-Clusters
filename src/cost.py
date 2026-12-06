@@ -10,6 +10,10 @@ THE THRESHOLD is chosen on the VALIDATION period (last 15% of the training perio
 unchanged to the test period. The test set is never used to choose anything. The best threshold *on
 test* is also reported ("test_tuned"), only to show how optimistic choosing on test would be.
 
+CPU. If usage_agg.py ran (USAGE=... in run_all.sh), each task's MEASURED mean CPU rate replaces its
+requested CPU: measured CPU-seconds / measured seconds, separately for its wasted attempts. Tasks with
+no measurements keep the requested CPU. cost_summary.json reports how much of the waste is measured.
+
 ASSUMPTIONS (state them on the slide, they are not facts from the trace):
   cores_per_unit : trace CPU is normalized, 1.0 = largest machine. We assume that is 32 cores.
   price          : $ per core-hour (cloud on-demand ballpark, default 0.04)
@@ -18,7 +22,7 @@ ASSUMPTIONS (state them on the slide, they are not facts from the trace):
 Net savings AS A SHARE OF WASTE, and the chosen threshold, do not depend on price or cores_per_unit:
 every dollar amount is (cpu_req * runtime) times the same constant price * cores_per_unit / 3600.
 """
-import argparse
+import argparse, os
 import numpy as np
 import pandas as pd
 from common import record_step, run_paths, write_json
@@ -29,11 +33,24 @@ SENS_RECOVERY = [0.25, 0.5, 0.75]
 SENS_OVERHEAD = [0.02, 0.05, 0.10, 0.20]
 
 
-def add_dollars(d, a):
-    usd_per_sec = d.cpu_req * a.cores_per_unit / 3600.0 * a.price
+def add_dollars(d, a, usage=None):
+    """usd = CPU rate x runtime x cores x price. CPU rate = measured mean usage when available, else requested."""
     d = d.copy()
-    d["usd"] = usd_per_sec * d.runtime_sec                # compute of all attempts
-    d["waste_usd"] = usd_per_sec * d.wasted_runtime_sec   # attempts that ended in EVICT/FAIL
+    cpu_total = cpu_waste = d.cpu_req.fillna(0.0)
+    d["cpu_source"] = "requested"
+    if usage is not None:
+        d = d.merge(usage, on="task_id", how="left")
+        measured = d.usage_seconds.fillna(0) > 0
+        rate = (d.usage_cpu_sec / d.usage_seconds).where(measured)
+        w_measured = d.usage_wasted_seconds.fillna(0) > 0
+        w_rate = (d.usage_wasted_cpu_sec / d.usage_wasted_seconds).where(w_measured, rate)
+        cpu_total = rate.fillna(d.cpu_req.fillna(0.0))
+        cpu_waste = w_rate.fillna(d.cpu_req.fillna(0.0))
+        d["cpu_source"] = np.where(measured, "measured", "requested")
+        d["waste_cpu_measured"] = w_measured
+    k = a.cores_per_unit / 3600.0 * a.price
+    d["usd"] = k * cpu_total * d.runtime_sec                # compute of all attempts
+    d["waste_usd"] = k * cpu_waste * d.wasted_runtime_sec   # attempts that ended in EVICT/FAIL
     return d
 
 
@@ -83,8 +100,12 @@ def evaluate(val, test, score, recovery, overhead):
 def main(a):
     P = run_paths(a.run)
     record_step(a.run, "cost", a)
-    test = add_dollars(pd.read_parquet(P["preds"]), a)
-    val = add_dollars(pd.read_parquet(P["val_preds"]), a)
+    usage = None
+    if os.path.exists(P["usage"]) and not a.requested_cpu:
+        usage = pd.read_parquet(P["usage"], columns=["task_id", "usage_cpu_sec", "usage_seconds",
+                                                     "usage_wasted_cpu_sec", "usage_wasted_seconds"])
+    test = add_dollars(pd.read_parquet(P["preds"]), a, usage)
+    val = add_dollars(pd.read_parquet(P["val_preds"]), a, usage)
 
     by_model, curves = {}, []
     for name, col in SCORES.items():
@@ -113,6 +134,11 @@ def main(a):
         "assumptions": {"cores_per_unit": a.cores_per_unit, "price_per_core_hour": a.price,
                         "recovery": a.recovery, "overhead": a.overhead},
         "model": "gbt_calibrated", "threshold_chosen_on": "validation",
+        "cpu_source": "measured usage where available, else requested" if usage is not None else "requested",
+        "test_share_of_waste_usd_measured": (float(test.loc[test.waste_cpu_measured, "waste_usd"].sum() / test.waste_usd.sum())
+                                             if usage is not None and test.waste_usd.sum() else None),
+        "test_share_of_compute_usd_measured": (float(test.loc[test.cpu_source == "measured", "usd"].sum() / test.usd.sum())
+                                               if usage is not None else None),
         "test_window_total_compute_usd": total_usd,
         "test_window_wasted_usd": total_waste,
         "wasted_share_of_compute": total_waste / total_usd,
@@ -127,6 +153,10 @@ def main(a):
     }
     write_json(summary, P["cost_summary"])
 
+    print(f"CPU source: {summary['cpu_source']}")
+    if usage is not None:
+        print(f"  measured share of test waste $: {summary['test_share_of_waste_usd_measured']:.1%}, "
+              f"of test compute $: {summary['test_share_of_compute_usd_measured']:.1%}")
     print(f"test waste ${total_waste:,.0f} of ${total_usd:,.0f} ({total_waste / total_usd:.1%})")
     print(f"{'model':16s} {'chosen on':10s} {'thr':>5s} {'edge':>5s} {'savings':>8s} {'prec':>5s} {'recall':>6s} {'flagged':>7s}")
     for name, r in by_model.items():
@@ -144,6 +174,8 @@ if __name__ == "__main__":
     ap.add_argument("--cores_per_unit", type=float, default=32.0)
     ap.add_argument("--price", type=float, default=0.04)
     ap.add_argument("--recovery", type=float, default=0.5)
+    ap.add_argument("--requested_cpu", action="store_true",
+                    help="ignore measured usage even if usage_agg.py ran (for before/after comparisons)")
     ap.add_argument("--overhead", "--fa_cost", dest="overhead", type=float, default=0.05,
                     help="premium on the compute of every flagged task (--fa_cost is the old name)")
     main(ap.parse_args())

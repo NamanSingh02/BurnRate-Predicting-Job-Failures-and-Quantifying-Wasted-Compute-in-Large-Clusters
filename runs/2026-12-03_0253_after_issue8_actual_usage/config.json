@@ -1,0 +1,71 @@
+{
+  "run": "2026-12-03_0253_after_issue8_actual_usage",
+  "name": "after_issue8_actual_usage",
+  "created": "2026-12-03T02:53:11",
+  "command": "RUN=after_issue8_actual_usage EVENTS=\"data/raw/real/task_events/*.csv.gz\" ./run_all.sh",
+  "events": "data/raw/real/task_events/*.csv.gz",
+  "n_files": 10,
+  "files": [
+    "data/raw/real/task_events/part-00000-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00001-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00002-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00003-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00004-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00005-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00006-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00007-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00008-of-00500.csv.gz",
+    "data/raw/real/task_events/part-00009-of-00500.csv.gz"
+  ],
+  "git_commit": "43c32b41e53adcba38fe276be0d4c6ead7c22009",
+  "git_dirty": true,
+  "git_changed_files": [
+    "M run_all.sh",
+    " M src/build_tasks.py",
+    " M src/common.py",
+    " M src/cost.py",
+    " M src/runlog.py",
+    "?? src/usage_agg.py"
+  ],
+  "python": "3.12.16",
+  "pyspark": "4.3.0",
+  "platform": "macOS-26.6.2-arm64-arm-64bit",
+  "java_home": "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home",
+  "steps": {
+    "build_tasks": {
+      "run": "2026-12-03_0253_after_issue8_actual_usage",
+      "events": "data/raw/real/task_events/*.csv.gz",
+      "include_kill": false,
+      "crashloop_fails_per_task": 1.0,
+      "crashloop_min_fails": 3,
+      "mem": "4g"
+    },
+    "usage_agg": {
+      "run": "2026-12-03_0253_after_issue8_actual_usage",
+      "usage": "data/raw/real/task_usage/*.csv.gz",
+      "mem": "6g"
+    },
+    "train": {
+      "run": "2026-12-03_0253_after_issue8_actual_usage",
+      "train_frac": 0.7,
+      "val_frac": 0.15,
+      "smooth": 20.0,
+      "iters": 60,
+      "depth": 5,
+      "exclude_crashloop": false,
+      "partitions": 8,
+      "mem": "4g"
+    },
+    "cost": {
+      "run": "2026-12-03_0253_after_issue8_actual_usage",
+      "cores_per_unit": 32.0,
+      "price": 0.04,
+      "recovery": 0.5,
+      "requested_cpu": false,
+      "overhead": 0.05
+    },
+    "make_figures": {
+      "run": "2026-12-03_0253_after_issue8_actual_usage"
+    }
+  }
+}

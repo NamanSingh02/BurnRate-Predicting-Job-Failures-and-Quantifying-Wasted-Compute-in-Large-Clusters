@@ -1,0 +1,69 @@
+{
+  "action": "flagged tasks run on non-preemptible capacity: recover `recovery` of their waste, pay `overhead` on all their compute",
+  "assumptions": {
+    "cores_per_unit": 32.0,
+    "price_per_core_hour": 0.04,
+    "recovery": 0.5,
+    "overhead": 0.05
+  },
+  "model": "gbt_calibrated",
+  "threshold_chosen_on": "validation",
+  "cpu_source": "measured usage where available, else requested",
+  "test_share_of_waste_usd_measured": 0.999661521763158,
+  "test_share_of_compute_usd_measured": 0.9999972109084553,
+  "test_window_total_compute_usd": 1457.1813643578255,
+  "test_window_wasted_usd": 157.9424297601194,
+  "wasted_share_of_compute": 0.10838899921680241,
+  "wasted_usd_by_kind": {
+    "BOTH": 10.730241488408408,
+    "EVICT": 133.12347435210864,
+    "FAIL": 14.08871391960237
+  },
+  "best_threshold": 0.04,
+  "threshold_at_edge": false,
+  "net_savings_usd_at_best": 6.116138860632233,
+  "net_savings_share_of_waste": 0.038723849379304426,
+  "precision_at_best": 0.08191437180295705,
+  "recall_at_best": 0.9993161224140878,
+  "flagged_share_at_best": 0.9973164493270158,
+  "by_model": {
+    "gbt_calibrated": {
+      "threshold": 0.04,
+      "threshold_at_edge": false,
+      "validation_net_share_of_waste": 0.3683321969716337,
+      "net_savings_usd": 6.116138860632233,
+      "net_savings_share_of_waste": 0.038723849379304426,
+      "precision": 0.08191437180295705,
+      "recall": 0.9993161224140878,
+      "flagged_share": 0.9973164493270158,
+      "test_tuned": {
+        "note": "best threshold chosen ON THE TEST SET: optimistic, for comparison only",
+        "threshold": 0.17,
+        "threshold_at_edge": false,
+        "net_savings_share_of_waste": 0.2874942700389132,
+        "precision": 0.617426820966644,
+        "recall": 0.4652077278167208,
+        "flagged_share": 0.061595874040840284
+      }
+    },
+    "gbt": {
+      "threshold": 0.02,
+      "threshold_at_edge": false,
+      "validation_net_share_of_waste": 0.36833013221860184,
+      "net_savings_usd": 6.111867264046765,
+      "net_savings_share_of_waste": 0.03869680410342792,
+      "precision": 0.0817048282031927,
+      "recall": 0.9993161224140878,
+      "flagged_share": 0.9998742085622039,
+      "test_tuned": {
+        "note": "best threshold chosen ON THE TEST SET: optimistic, for comparison only",
+        "threshold": 0.91,
+        "threshold_at_edge": false,
+        "net_savings_share_of_waste": 0.28760656060773815,
+        "precision": 0.5585420484626349,
+        "recall": 0.4689690545392375,
+        "flagged_share": 0.06864019455742379
+      }
+    }
+  }
+}

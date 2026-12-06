@@ -22,9 +22,9 @@ data/processed/*
 # runs/<run>/ (json, csv, figures, README) IS tracked: it is the record of every result.
 # Large per-run files live in data/processed/<run>/ (ignored above).
 # Old single-run output folders, no longer written by the pipeline:
-models/
-results/
-figures/
+/models/
+/results/
+/figures/
 # results_synthetic_example/ and figures_example/ are kept on purpose as samples
 
 # --- Spark / streaming runtime ---

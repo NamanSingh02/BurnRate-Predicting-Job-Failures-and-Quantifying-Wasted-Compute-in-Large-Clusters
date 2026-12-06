@@ -77,7 +77,9 @@ def run_paths(run):
             "metrics": os.path.join(d, "metrics.json"), "cost_summary": os.path.join(d, "cost_summary.json"),
             "cost_curve": os.path.join(d, "cost_curve.csv"), "calibration": os.path.join(d, "calibration.csv"),
             "val_preds": os.path.join(p, "val_preds"), "calibrator": os.path.join(p, "calibrator_isotonic"),
-            "sensitivity": os.path.join(d, "sensitivity.csv")}
+            "sensitivity": os.path.join(d, "sensitivity.csv"),
+            "attempts": os.path.join(p, "attempts"), "usage": os.path.join(p, "usage_per_task"),
+            "usage_summary": os.path.join(d, "usage_summary.json")}
 
 
 def list_runs():
