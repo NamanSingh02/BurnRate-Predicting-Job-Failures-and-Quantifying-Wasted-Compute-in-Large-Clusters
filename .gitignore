@@ -44,3 +44,7 @@ _SUCCESS
 .vscode/
 .idea/
 *.swp
+
+/writeup/*
+!/writeup/.gitkeep
+
