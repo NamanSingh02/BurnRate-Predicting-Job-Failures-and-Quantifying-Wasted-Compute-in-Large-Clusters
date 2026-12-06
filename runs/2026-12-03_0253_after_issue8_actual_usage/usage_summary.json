@@ -1,0 +1,18 @@
+{
+  "usage_files": "data/raw/real/task_usage/*.csv.gz",
+  "usage_rows_read": 25152365,
+  "usage_rows_matched_to_attempts": 3150648,
+  "bad_types_for_waste": [
+    2,
+    3
+  ],
+  "tasks": 237860,
+  "tasks_with_usage": 237222,
+  "share_tasks_with_usage": 0.9973177499369377,
+  "share_runtime_measured": 0.9929672953961703,
+  "tasks_with_waste": 24335,
+  "waste_tasks_with_usage": 24256,
+  "share_wasted_runtime_measured": 0.9973881808009051,
+  "actual_over_requested_cpu": 0.6291416868341267,
+  "seconds": 28.7
+}

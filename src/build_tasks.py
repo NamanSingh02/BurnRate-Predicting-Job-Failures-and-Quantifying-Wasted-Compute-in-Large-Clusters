@@ -69,6 +69,8 @@ def main(a):
         *key, F.col("time").alias("start"), F.col("next_time").alias("end"),
         F.col("next_type").alias("end_type"),
         ((F.col("next_time") - F.col("time")) / 1e6).alias("runtime_sec"))
+    # Saved so usage_agg.py can assign measured CPU usage to attempts.
+    attempts.write.mode("overwrite").parquet(p["attempts"])
     open_attempts = (paired.filter(F.col("next_type").isNull())          # still running at window end
                      .groupBy(*key).agg(F.lit(1).alias("has_open_attempt")))
 

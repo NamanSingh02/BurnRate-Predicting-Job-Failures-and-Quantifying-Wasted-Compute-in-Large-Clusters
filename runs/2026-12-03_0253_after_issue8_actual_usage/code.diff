@@ -1,0 +1,256 @@
+diff --git a/run_all.sh b/run_all.sh
+index ed6dc0e..edfde03 100755
+--- a/run_all.sh
++++ b/run_all.sh
+@@ -2,6 +2,7 @@
+ # Full pipeline. Every run gets its own folder: runs/<YYYY-MM-DD_HHMM>_<RUN>/ (never overwritten).
+ #   Synthetic smoke test:  ./run_all.sh
+ #   Real trace:            RUN=baseline_10parts EVENTS="data/raw/real/task_events/*.csv.gz" ./run_all.sh
++#   Actual CPU usage:      USAGE="data/raw/real/task_usage/*.csv.gz"  (task_usage parts covering the same hours)
+ #   Extra args per step:   BUILD_ARGS="..." TRAIN_ARGS="..." COST_ARGS="..."   NOTE="text for the run README"
+ set -e
+ cd "$(dirname "$0")"
+@@ -26,6 +27,7 @@ RUN_ID="$(date +%Y-%m-%d_%H%M)_${RUN}"
+ 
+ python src/runlog.py init --run "$RUN_ID" --name "$RUN" --events "$EVENTS"
+ python src/build_tasks.py --run "$RUN_ID" --events "$EVENTS" $BUILD_ARGS
++if [ -n "$USAGE" ]; then python src/usage_agg.py --run "$RUN_ID" --usage "$USAGE"; fi
+ python src/train.py --run "$RUN_ID" $TRAIN_ARGS
+ python src/cost.py --run "$RUN_ID" $COST_ARGS
+ python src/make_figures.py --run "$RUN_ID"
+diff --git a/src/build_tasks.py b/src/build_tasks.py
+index 9fce932..2b6aa0f 100644
+--- a/src/build_tasks.py
++++ b/src/build_tasks.py
+@@ -69,6 +69,8 @@ def main(a):
+         *key, F.col("time").alias("start"), F.col("next_time").alias("end"),
+         F.col("next_type").alias("end_type"),
+         ((F.col("next_time") - F.col("time")) / 1e6).alias("runtime_sec"))
++    # Saved so usage_agg.py can assign measured CPU usage to attempts.
++    attempts.write.mode("overwrite").parquet(p["attempts"])
+     open_attempts = (paired.filter(F.col("next_type").isNull())          # still running at window end
+                      .groupBy(*key).agg(F.lit(1).alias("has_open_attempt")))
+ 
+diff --git a/src/common.py b/src/common.py
+index f9c43d1..371092e 100644
+--- a/src/common.py
++++ b/src/common.py
+@@ -77,7 +77,9 @@ def run_paths(run):
+             "metrics": os.path.join(d, "metrics.json"), "cost_summary": os.path.join(d, "cost_summary.json"),
+             "cost_curve": os.path.join(d, "cost_curve.csv"), "calibration": os.path.join(d, "calibration.csv"),
+             "val_preds": os.path.join(p, "val_preds"), "calibrator": os.path.join(p, "calibrator_isotonic"),
+-            "sensitivity": os.path.join(d, "sensitivity.csv")}
++            "sensitivity": os.path.join(d, "sensitivity.csv"),
++            "attempts": os.path.join(p, "attempts"), "usage": os.path.join(p, "usage_per_task"),
++            "usage_summary": os.path.join(d, "usage_summary.json")}
+ 
+ 
+ def list_runs():
+diff --git a/src/cost.py b/src/cost.py
+index 322dc70..46e3624 100644
+--- a/src/cost.py
++++ b/src/cost.py
+@@ -10,6 +10,10 @@ THE THRESHOLD is chosen on the VALIDATION period (last 15% of the training perio
+ unchanged to the test period. The test set is never used to choose anything. The best threshold *on
+ test* is also reported ("test_tuned"), only to show how optimistic choosing on test would be.
+ 
++CPU. If usage_agg.py ran (USAGE=... in run_all.sh), each task's MEASURED mean CPU rate replaces its
++requested CPU: measured CPU-seconds / measured seconds, separately for its wasted attempts. Tasks with
++no measurements keep the requested CPU. cost_summary.json reports how much of the waste is measured.
++
+ ASSUMPTIONS (state them on the slide, they are not facts from the trace):
+   cores_per_unit : trace CPU is normalized, 1.0 = largest machine. We assume that is 32 cores.
+   price          : $ per core-hour (cloud on-demand ballpark, default 0.04)
+@@ -18,7 +22,7 @@ ASSUMPTIONS (state them on the slide, they are not facts from the trace):
+ Net savings AS A SHARE OF WASTE, and the chosen threshold, do not depend on price or cores_per_unit:
+ every dollar amount is (cpu_req * runtime) times the same constant price * cores_per_unit / 3600.
+ """
+-import argparse
++import argparse, os
+ import numpy as np
+ import pandas as pd
+ from common import record_step, run_paths, write_json
+@@ -29,11 +33,24 @@ SENS_RECOVERY = [0.25, 0.5, 0.75]
+ SENS_OVERHEAD = [0.02, 0.05, 0.10, 0.20]
+ 
+ 
+-def add_dollars(d, a):
+-    usd_per_sec = d.cpu_req * a.cores_per_unit / 3600.0 * a.price
++def add_dollars(d, a, usage=None):
++    """usd = CPU rate x runtime x cores x price. CPU rate = measured mean usage when available, else requested."""
+     d = d.copy()
+-    d["usd"] = usd_per_sec * d.runtime_sec                # compute of all attempts
+-    d["waste_usd"] = usd_per_sec * d.wasted_runtime_sec   # attempts that ended in EVICT/FAIL
++    cpu_total = cpu_waste = d.cpu_req.fillna(0.0)
++    d["cpu_source"] = "requested"
++    if usage is not None:
++        d = d.merge(usage, on="task_id", how="left")
++        measured = d.usage_seconds.fillna(0) > 0
++        rate = (d.usage_cpu_sec / d.usage_seconds).where(measured)
++        w_measured = d.usage_wasted_seconds.fillna(0) > 0
++        w_rate = (d.usage_wasted_cpu_sec / d.usage_wasted_seconds).where(w_measured, rate)
++        cpu_total = rate.fillna(d.cpu_req.fillna(0.0))
++        cpu_waste = w_rate.fillna(d.cpu_req.fillna(0.0))
++        d["cpu_source"] = np.where(measured, "measured", "requested")
++        d["waste_cpu_measured"] = w_measured
++    k = a.cores_per_unit / 3600.0 * a.price
++    d["usd"] = k * cpu_total * d.runtime_sec                # compute of all attempts
++    d["waste_usd"] = k * cpu_waste * d.wasted_runtime_sec   # attempts that ended in EVICT/FAIL
+     return d
+ 
+ 
+@@ -83,8 +100,12 @@ def evaluate(val, test, score, recovery, overhead):
+ def main(a):
+     P = run_paths(a.run)
+     record_step(a.run, "cost", a)
+-    test = add_dollars(pd.read_parquet(P["preds"]), a)
+-    val = add_dollars(pd.read_parquet(P["val_preds"]), a)
++    usage = None
++    if os.path.exists(P["usage"]) and not a.requested_cpu:
++        usage = pd.read_parquet(P["usage"], columns=["task_id", "usage_cpu_sec", "usage_seconds",
++                                                     "usage_wasted_cpu_sec", "usage_wasted_seconds"])
++    test = add_dollars(pd.read_parquet(P["preds"]), a, usage)
++    val = add_dollars(pd.read_parquet(P["val_preds"]), a, usage)
+ 
+     by_model, curves = {}, []
+     for name, col in SCORES.items():
+@@ -113,6 +134,11 @@ def main(a):
+         "assumptions": {"cores_per_unit": a.cores_per_unit, "price_per_core_hour": a.price,
+                         "recovery": a.recovery, "overhead": a.overhead},
+         "model": "gbt_calibrated", "threshold_chosen_on": "validation",
++        "cpu_source": "measured usage where available, else requested" if usage is not None else "requested",
++        "test_share_of_waste_usd_measured": (float(test.loc[test.waste_cpu_measured, "waste_usd"].sum() / test.waste_usd.sum())
++                                             if usage is not None and test.waste_usd.sum() else None),
++        "test_share_of_compute_usd_measured": (float(test.loc[test.cpu_source == "measured", "usd"].sum() / test.usd.sum())
++                                               if usage is not None else None),
+         "test_window_total_compute_usd": total_usd,
+         "test_window_wasted_usd": total_waste,
+         "wasted_share_of_compute": total_waste / total_usd,
+@@ -127,6 +153,10 @@ def main(a):
+     }
+     write_json(summary, P["cost_summary"])
+ 
++    print(f"CPU source: {summary['cpu_source']}")
++    if usage is not None:
++        print(f"  measured share of test waste $: {summary['test_share_of_waste_usd_measured']:.1%}, "
++              f"of test compute $: {summary['test_share_of_compute_usd_measured']:.1%}")
+     print(f"test waste ${total_waste:,.0f} of ${total_usd:,.0f} ({total_waste / total_usd:.1%})")
+     print(f"{'model':16s} {'chosen on':10s} {'thr':>5s} {'edge':>5s} {'savings':>8s} {'prec':>5s} {'recall':>6s} {'flagged':>7s}")
+     for name, r in by_model.items():
+@@ -144,6 +174,8 @@ if __name__ == "__main__":
+     ap.add_argument("--cores_per_unit", type=float, default=32.0)
+     ap.add_argument("--price", type=float, default=0.04)
+     ap.add_argument("--recovery", type=float, default=0.5)
++    ap.add_argument("--requested_cpu", action="store_true",
++                    help="ignore measured usage even if usage_agg.py ran (for before/after comparisons)")
+     ap.add_argument("--overhead", "--fa_cost", dest="overhead", type=float, default=0.05,
+                     help="premium on the compute of every flagged task (--fa_cost is the old name)")
+     main(ap.parse_args())
+diff --git a/src/runlog.py b/src/runlog.py
+index 82d3ced..ab15413 100644
+--- a/src/runlog.py
++++ b/src/runlog.py
+@@ -78,6 +78,7 @@ def finish(a):
+     row["best_threshold"] = cs.get("best_threshold")
+     row["savings_share"] = cs.get("net_savings_share_of_waste")
+     row["threshold_chosen_on"] = cs.get("threshold_chosen_on", "test")
++    row["cpu_source"] = cs.get("cpu_source", "requested")
+     main = cs.get("by_model", {}).get(cs.get("model"), {})
+     row["savings_share_test_tuned"] = main.get("test_tuned", {}).get("net_savings_share_of_waste")
+
+# ===== untracked file: src/usage_agg.py =====
+"""Measured CPU usage per task, from the trace's task_usage table (Spark).
+
+task_usage has one row per task per measurement window (usually 5 minutes):
+  column 1 start time, 2 end time (microseconds), 3 job ID, 4 task index,
+  column 6 CPU rate = mean CPU used in that window, in the same normalized units as the CPU request
+  (1.0 = the largest machine's cores).
+
+Each window is assigned to the attempt (from build_tasks.py) whose [start, end) contains the window's
+midpoint. Per task we then sum:
+  usage_cpu_sec          measured CPU-seconds over all attempts (normalized; x cores_per_unit = core-seconds)
+  usage_seconds          seconds of measurement windows over all attempts
+  usage_wasted_cpu_sec   the same, only for attempts that ended in a "bad" way (EVICT/FAIL, + KILL with --include_kill)
+  usage_wasted_seconds
+cost.py turns these into a measured mean CPU rate per task (cpu_sec / seconds) and uses it in place of the
+requested CPU; tasks without measurements keep the requested CPU.
+
+  python src/usage_agg.py --run <run> --usage "data/raw/real/task_usage/*.csv.gz"
+The usage parts must cover the same hours as the task_events parts (both are split by time).
+"""
+import argparse, json, time
+from pyspark.sql import functions as F, types as T
+from common import get_spark, record_step, run_paths, write_json
+
+USAGE_SCHEMA = T.StructType(
+    [T.StructField(n, t) for n, t in [
+        ("start", T.LongType()), ("end", T.LongType()), ("job_id", T.LongType()), ("task_index", T.IntegerType()),
+        ("machine_id", T.LongType()), ("cpu_rate", T.DoubleType())]] +
+    [T.StructField(f"c{i}", T.StringType()) for i in range(7, 21)])     # other 14 columns, unused
+EVICT, FAIL, KILL = 2, 3, 5
+
+
+def main(a):
+    t0 = time.time()
+    P = run_paths(a.run)
+    record_step(a.run, "usage_agg", a)
+    ds = json.load(open(P["data_summary"]))
+    bad_types = [EVICT, FAIL] + ([KILL] if ds.get("include_kill") else [])
+    spark = get_spark("burnrate-usage", a.mem)
+
+    u = spark.read.csv(a.usage, schema=USAGE_SCHEMA).select("start", "end", "job_id", "task_index", "cpu_rate")
+    u = u.filter(F.col("cpu_rate").isNotNull() & (F.col("end") > F.col("start")))
+    att = spark.read.parquet(P["attempts"])
+    tasks = spark.read.parquet(P["tasks"]).select("task_id", "job_id", "task_index", "cpu_req", "total_runtime_sec",
+                                                  "wasted_runtime_sec")
+
+    key = ["job_id", "task_index"]
+    w = (u.withColumn("mid", (F.col("start") + F.col("end")) / 2)
+          .withColumn("win_sec", (F.col("end") - F.col("start")) / 1e6)
+          .withColumn("cpu_sec", F.col("cpu_rate") * F.col("win_sec")))
+    m = (w.join(att.select(*key, F.col("start").alias("a_start"), F.col("end").alias("a_end"), "end_type"), key)
+          .filter((F.col("mid") >= F.col("a_start")) & (F.col("mid") < F.col("a_end"))))
+    bad = F.col("end_type").isin(bad_types)
+    per_task = m.groupBy(*key).agg(
+        F.sum("cpu_sec").alias("usage_cpu_sec"), F.sum("win_sec").alias("usage_seconds"),
+        F.sum(F.when(bad, F.col("cpu_sec")).otherwise(0.0)).alias("usage_wasted_cpu_sec"),
+        F.sum(F.when(bad, F.col("win_sec")).otherwise(0.0)).alias("usage_wasted_seconds"),
+        F.count("*").alias("usage_windows"))
+    out = tasks.join(per_task, key, "inner").select("task_id", *key, "usage_cpu_sec", "usage_seconds",
+                                                    "usage_wasted_cpu_sec", "usage_wasted_seconds", "usage_windows")
+    out.write.mode("overwrite").parquet(P["usage"])
+
+    # Coverage and sanity numbers.
+    out = spark.read.parquet(P["usage"])
+    rows_read, rows_matched = u.count(), m.count()
+    j = tasks.join(out, ["task_id", *key], "left")
+    s = j.agg(F.count("*").alias("tasks"), F.count("usage_cpu_sec").alias("tasks_with_usage"),
+              F.sum("total_runtime_sec").alias("rt"), F.sum("usage_seconds").alias("measured"),
+              F.sum("wasted_runtime_sec").alias("wrt"), F.sum("usage_wasted_seconds").alias("wmeasured"),
+              F.sum(F.when(F.col("wasted_runtime_sec") > 0, 1).otherwise(0)).alias("tasks_with_waste"),
+              F.sum(F.when((F.col("wasted_runtime_sec") > 0) & (F.col("usage_wasted_seconds") > 0), 1)
+                    .otherwise(0)).alias("waste_tasks_with_usage"),
+              # measured vs requested CPU over the same measured seconds
+              F.sum(F.when(F.col("cpu_req").isNotNull(), F.col("usage_cpu_sec"))).alias("cpu_actual"),
+              F.sum(F.col("cpu_req") * F.col("usage_seconds")).alias("cpu_requested")).first()
+    summary = {"usage_files": a.usage, "usage_rows_read": rows_read,
+               "usage_rows_matched_to_attempts": rows_matched,
+               "bad_types_for_waste": bad_types,
+               "tasks": s.tasks, "tasks_with_usage": s.tasks_with_usage,
+               "share_tasks_with_usage": s.tasks_with_usage / s.tasks,
+               "share_runtime_measured": (s.measured or 0) / s.rt if s.rt else None,
+               "tasks_with_waste": s.tasks_with_waste, "waste_tasks_with_usage": s.waste_tasks_with_usage,
+               "share_wasted_runtime_measured": (s.wmeasured or 0) / s.wrt if s.wrt else None,
+               "actual_over_requested_cpu": s.cpu_actual / s.cpu_requested if s.cpu_requested else None,
+               "seconds": round(time.time() - t0, 1)}
+    write_json(summary, P["usage_summary"])
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", required=True)
+    ap.add_argument("--usage", required=True, help="task_usage part files covering the same hours as task_events")
+    ap.add_argument("--mem", default="6g")
+    main(ap.parse_args())
+
