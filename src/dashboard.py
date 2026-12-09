@@ -595,7 +595,7 @@ with tab4:
     def live():
         if cloud_bucket:
             from botocore.exceptions import BotoCoreError, ClientError
-            from cloud_stream_control import start_replay, stop_replay
+            from cloud_stream_control import clear_replay, start_replay, stop_replay
             try:
                 snapshot = load_cloud_replay(cloud_bucket)
             except (BotoCoreError, ClientError) as error:
@@ -626,6 +626,16 @@ with tab4:
                         st.success("Stop requested. The last results will remain available.")
                     else:
                         st.info("No replay can be stopped yet; if it is starting, try again shortly.")
+            if st.button("Clear live stream", key="clear_cloud_replay"):
+                try:
+                    cleared = clear_replay(cloud_bucket, run)
+                except (BotoCoreError, ClientError, RuntimeError) as error:
+                    st.error(f"Could not clear the cloud replay: {error}")
+                else:
+                    if cleared:
+                        st.rerun()
+                    else:
+                        st.info("Stop the replay and wait for it to finish before clearing.")
             if snapshot is None:
                 st.info("The cloud replay has not published a status yet.")
                 return
@@ -654,6 +664,11 @@ with tab4:
             top_path = f"{R}/stream_top.csv"
             top = pd.read_csv(top_path) if os.path.exists(top_path) else pd.DataFrame()
         if s.empty:
+            if cloud_bucket and snapshot.get("totals") == {"batches": 0, "tasks": 0, "flagged": 0}:
+                c = st.columns(3)
+                c[0].metric("Batches scored", 0)
+                c[1].metric("Tasks scored", "0")
+                c[2].metric("Tasks flagged", "0")
             st.info("Waiting for the first scored batch...")
             return
         if "threshold" in s.columns and not s["threshold"].dropna().empty:

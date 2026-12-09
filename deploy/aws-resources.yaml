@@ -53,7 +53,9 @@ Resources:
                 Action: s3:GetObject
                 Resource: !Sub '${RunBucket.Arn}/${RunObjectKey}'
               - Effect: Allow
-                Action: s3:GetObject
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
                 Resource: !Sub '${RunBucket.Arn}/live/status.json'
               - Effect: Allow
                 Action: s3:GetObject

@@ -220,6 +220,54 @@ class DashboardOverviewTests(unittest.TestCase):
         self.assertTrue(any(m.label == "Tasks scored" and m.value == "10,000" for m in app.metric))
         self.assertEqual(client.get_object.call_args.kwargs["Key"], "live/status.json")
 
+    def test_cloud_stream_shows_zero_counts_before_first_replay(self):
+        self.make_run("demo_run", predictions=True)
+        snapshot = {
+            "run": "demo_run", "state": "stopped",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "batches": [], "top": [], "totals": {"batches": 0, "tasks": 0, "flagged": 0},
+        }
+        client = mock.Mock()
+        client.get_object.side_effect = lambda **kwargs: {"Body": io.BytesIO(json.dumps(snapshot).encode())}
+        with mock.patch.dict(os.environ, {"BURNRATE_S3_BUCKET": "example"}), \
+             mock.patch("boto3.client", return_value=client), \
+             mock.patch("cloud_stream_control.start_replay") as start:
+            app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+            start.assert_not_called()
+        self.assertFalse(app.exception)
+        values = {item.label: item.value for item in app.metric}
+        self.assertEqual(values["Batches scored"], "0")
+        self.assertEqual(values["Tasks scored"], "0")
+        self.assertEqual(values["Tasks flagged"], "0")
+        self.assertTrue(any("Waiting for the first scored batch" in item.value for item in app.info))
+
+    def test_cloud_clear_button_requires_stop_and_shows_reset(self):
+        self.make_run("demo_run", predictions=True)
+        snapshot = {
+            "run": "demo_run", "state": "running", "updated_at": datetime.now(timezone.utc).isoformat(),
+            "batches": [{"batch": 1, "tasks": 500, "flagged": 20}],
+            "totals": {"batches": 1, "tasks": 500, "flagged": 20}, "top": [],
+        }
+        client = mock.Mock()
+        client.get_object.side_effect = lambda **kwargs: {"Body": io.BytesIO(json.dumps(snapshot).encode())}
+        with mock.patch.dict(os.environ, {"BURNRATE_S3_BUCKET": "example"}), \
+             mock.patch("boto3.client", return_value=client):
+            app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+            with mock.patch("cloud_stream_control.clear_replay", return_value=False) as clear:
+                next(button for button in app.button if button.label == "Clear live stream").click().run()
+                clear.assert_called_once_with("example", "demo_run")
+                self.assertTrue(any("Stop the replay" in item.value for item in app.info))
+                def reset(bucket, run):
+                    snapshot.update(state="stopped", batches=[], top=[],
+                                    totals={"batches": 0, "tasks": 0, "flagged": 0})
+                    return True
+                clear.side_effect = reset
+                next(button for button in app.button if button.label == "Clear live stream").click().run()
+        self.assertFalse(app.exception)
+        values = {item.label: item.value for item in app.metric}
+        self.assertEqual([values[key] for key in ("Batches scored", "Tasks scored", "Tasks flagged")],
+                         ["0", "0", "0"])
+
     def test_cloud_pipeline_does_not_show_another_runs_replay(self):
         self.make_run("selected_run", predictions=True)
         snapshot = {"run": "different_run", "top": [{"job_id": "wrong"}]}
