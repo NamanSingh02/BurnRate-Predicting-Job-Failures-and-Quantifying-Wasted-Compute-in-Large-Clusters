@@ -73,6 +73,19 @@ def read_json(path):
         return json.load(file)
 
 
+def rate(numerator, denominator):
+    """Format a share without rounding partial shares to zero or one."""
+    if not denominator:
+        return "n/a"
+    value = numerator / denominator
+    formatted = f"{value:.1%}"
+    if value < 1 and formatted == "100.0%":
+        return "<100%"
+    if value > 0 and formatted == "0.0%":
+        return ">0%"
+    return formatted
+
+
 def select_pipeline_stage(key, stage):
     """Keep the selected pipeline stage for the current run."""
     st.session_state[key] = stage
@@ -176,7 +189,7 @@ if preds is not None:
 tab1, pipeline, tab2, tab3, tab4 = st.tabs(["Overview", "Pipeline", "Model", "Cost what-if", "Live stream"])
 
 with tab1:
-    st.markdown('<div class="br-kicker">01 / Project overview</div>', unsafe_allow_html=True)
+    st.markdown('<div class="br-kicker">Project overview</div>', unsafe_allow_html=True)
     st.header("A big-data pipeline, from events to decisions")
     st.write(
         "Cluster traces contain millions of events, but decisions happen at task submission. "
@@ -192,6 +205,19 @@ with tab1:
     c[2].metric("Failure / eviction rate", f"{ds['label_rate']:.1%}" if ds.get("label_rate") is not None else "n/a")
     c[3].metric("Test tasks", f"{m['n_test']:,}" if m.get("n_test") is not None else "n/a")
     st.caption("Event and task totals cover the selected run; model results use the held-out test period.")
+
+    st.subheader("Retry-aware wasted runtime")
+    all_attempts = ds.get("wasted_runtime_hours_all_attempts")
+    final_attempt = ds.get("wasted_runtime_hours_final_attempt_only")
+    if all_attempts is not None and final_attempt is not None:
+        a, b = st.columns(2)
+        a.metric("All attempts", f"{all_attempts:,.0f} h")
+        b.metric("Final attempt only", f"{final_attempt:,.0f} h")
+        ratio = f" ({all_attempts / final_attempt:.2f}× as much)" if final_attempt > 0 else ""
+        st.caption("Across the full run, including failed or evicted attempts before a later retry"
+                   f"{ratio}. These are execution hours, not CPU core-hours.")
+    else:
+        st.info("Comparable retry-aware and final-attempt runtime totals are not available for this run.")
 
     st.subheader("How the project works")
     stages = [
@@ -272,7 +298,7 @@ with tab1:
 
 with pipeline:
     st.badge(f"Run: {run}", color="primary")
-    st.markdown('<div class="br-kicker">Pipeline / From data to decisions</div>', unsafe_allow_html=True)
+    st.markdown('<div class="br-kicker">Data pipeline</div>', unsafe_allow_html=True)
     st.header("Follow the data through BurnRate")
     st.write("Select a stage in the diagram. Independent examples, not the same tasks tracked end to end.")
     stages = ["Raw events", "Processed tasks", "Predictions", "Cost analysis", "Historical replay"]
@@ -281,10 +307,12 @@ with pipeline:
         st.session_state[stage_key] = stages[0]
     stage = st.session_state[stage_key]
     flow = st.columns([1, 0.1, 1, 0.1, 1], vertical_alignment="center")
+    stage_technology = ["Trace CSV", "Spark SQL → Parquet", "Spark MLlib · train, validate and score"]
     for index, name in enumerate(stages[:3]):
         flow[index * 2].button(f"{index + 1:02d} · {name}", key=f"stage_button_{run}_{index}",
                                on_click=select_pipeline_stage, args=(stage_key, name),
                                type="primary" if stage == name else "secondary", width="stretch")
+        flow[index * 2].caption(stage_technology[index])
         if index < 2:
             flow[index * 2 + 1].markdown('<span class="br-flow-arrow" aria-hidden="true"></span>',
                                           unsafe_allow_html=True)
@@ -418,8 +446,19 @@ with tab2:
             ("GBT, calibrated", "gbt_calibrated")]
     tbl = pd.DataFrame([{"Model": n, "AUC-ROC": m[k]["auc_roc"], "AUC-PR": m[k]["auc_pr"]} for n, k in rows if k in m])
     st.dataframe(tbl.style.format({"AUC-ROC": "{:.3f}", "AUC-PR": "{:.3f}"}), hide_index=True, width="stretch")
-    st.caption(f"Time-based split: train {m['n_train']:,} tasks, test {m['n_test']:,} later tasks. "
-               f"Random-guess AUC-PR = base rate {m['test_pos_rate']:.1%}.")
+    st.subheader("Chronological evaluation")
+    periods = [("Fit" if m.get("n_val") is not None else "Training", "n_train"),
+               ("Validation", "n_val"), ("Test", "n_test")]
+    for column, (label, key) in zip(st.columns(3), periods):
+        value = m.get(key)
+        column.metric(f"{label} tasks", f"{value:,}" if value is not None else "n/a")
+    st.caption("Earlier submissions → later submissions. Models are trained on the fit period when a "
+               "validation split is recorded; test evaluates later tasks. Validation can be used for "
+               "calibration and policy selection.")
+    st.caption("Fit-period user history is not strictly point-in-time for every training task, "
+               "so stricter as-of evaluation is needed before production use.")
+    if m.get("test_pos_rate") is not None:
+        st.caption(f"Random-guess AUC-PR = test base rate {m['test_pos_rate']:.1%}.")
     a, b = st.columns(2)
     for col, img in ((a, "02_pr_roc.png"), (b, "04_feature_importance.png")):
         if os.path.exists(f"{F}/{img}"):
@@ -443,11 +482,26 @@ with tab3:
         avoided = recovery * d.loc[f, "waste_usd"].sum()
         cost = overhead * d.loc[f, "usd"].sum()
         c = st.columns(5)
-        c[0].metric("Tasks flagged", f"{f.mean():.0%}")
-        c[1].metric("Precision", f"{tp / max(tp + fp, 1):.0%}")
-        c[2].metric("Recall", f"{tp / max(tp + fn, 1):.0%}")
+        c[0].metric("Tasks flagged", rate(int(f.sum()), len(d)))
+        c[1].metric("Precision", rate(int(tp), int(tp + fp)))
+        c[2].metric("Recall", rate(int(tp), int(tp + fn)))
         c[3].metric("Waste avoided", f"${avoided:,.0f}")
         c[4].metric("Net savings", f"${avoided - cost:,.0f}")
+
+        st.subheader("Selected threshold vs flag all")
+        flag_all_avoided = recovery * d.waste_usd.sum()
+        flag_all_overhead = overhead * d.usd.sum()
+        comparison = pd.DataFrame([
+            {"Policy": "Selected threshold", "Tasks flagged": rate(int(f.sum()), len(d)),
+             "Waste avoided": avoided, "Overhead": cost, "Net savings": avoided - cost},
+            {"Policy": "Flag all", "Tasks flagged": rate(len(d), len(d)),
+             "Waste avoided": flag_all_avoided, "Overhead": flag_all_overhead,
+             "Net savings": flag_all_avoided - flag_all_overhead},
+        ]).set_index("Policy")
+        st.table(comparison.style.format({key: "${:,.2f}" for key in
+                                        ("Waste avoided", "Overhead", "Net savings")}))
+        st.caption("Both use requested CPU and the current sidebar assumptions, not measured savings "
+                   "or the run's saved results, which may use measured CPU.")
 
         ts = np.round(np.arange(0.01, 1.0, 0.01), 2)
         curve = []
@@ -463,6 +517,28 @@ with tab3:
                    f"The best threshold on this test window would be {best:.2f}; picking it here is optimistic "
                    f"because it uses the answers. "
                    f"(net savings ${curve.loc[best, 'net savings']:,.0f}). Change the sidebar to see how sensitive this is.")
+
+    st.subheader("Saved sensitivity analysis")
+    if os.path.exists(P["sensitivity"]):
+        sensitivity = pd.read_csv(P["sensitivity"])
+        needed = {"recovery", "overhead", "net_savings_share_of_waste"}
+        if needed.issubset(sensitivity.columns):
+            grid = sensitivity.pivot(index="recovery", columns="overhead", values="net_savings_share_of_waste")
+            grid.index = [f"{value:.0%}" for value in grid.index]
+            grid.columns = [f"{value:.0%}" for value in grid.columns]
+            grid.index.name = "Recovery"
+            grid.columns.name = "Overhead"
+            st.table(grid.style.format("{:.1%}", na_rep="n/a"))
+            selection = ("Each cell's threshold was re-selected on validation; this can make test results "
+                         "non-monotonic. " if saved_cost and saved_cost.get("threshold_chosen_on") == "validation"
+                         else "Threshold selection details depend on the saved run. ")
+            st.caption("Test net savings as a share of waste. " + selection
+                       + "The saved analysis uses the run's CPU source and assumptions, "
+                       "not the interactive sidebar settings.")
+        else:
+            st.warning("The saved sensitivity file does not contain the expected columns.")
+    else:
+        st.info("A sensitivity analysis is not available for this run.")
 
 with tab4:
     st.subheader("Live scoring replay")

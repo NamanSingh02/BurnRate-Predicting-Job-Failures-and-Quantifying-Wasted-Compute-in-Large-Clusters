@@ -63,7 +63,46 @@ class DashboardOverviewTests(unittest.TestCase):
         threshold = next(item for item in app.slider if item.label.startswith("Flag a task"))
         threshold.set_value(0.9).run()
         flagged = next(item.value for item in app.metric if item.label == "Tasks flagged")
-        self.assertEqual(flagged, "0%")
+        self.assertEqual(flagged, "0.0%")
+
+    def test_report_comparisons_and_validation_are_driven_by_run_data(self):
+        self.make_run("report_comparison", predictions=True)
+        run = Path("runs") / "report_comparison"
+        summary = json.loads((run / "data_summary.json").read_text())
+        summary.update({"wasted_runtime_hours_all_attempts": 60,
+                        "wasted_runtime_hours_final_attempt_only": 20})
+        (run / "data_summary.json").write_text(json.dumps(summary))
+        metrics = json.loads((run / "metrics.json").read_text())
+        metrics["n_val"] = 1
+        (run / "metrics.json").write_text(json.dumps(metrics))
+        cost = json.loads((run / "cost_summary.json").read_text())
+        cost["threshold_chosen_on"] = "validation"
+        (run / "cost_summary.json").write_text(json.dumps(cost))
+        pd.DataFrame({"recovery": [0.25, 0.5], "overhead": [0.05, 0.05],
+                      "net_savings_share_of_waste": [-0.2, 0.1]}).to_csv(run / "sensitivity.csv", index=False)
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+        self.assertFalse(app.exception)
+        values = {item.label: item.value for item in app.metric}
+        self.assertEqual(values["All attempts"], "60 h")
+        self.assertEqual(values["Final attempt only"], "20 h")
+        self.assertEqual(values["Fit tasks"], "2")
+        self.assertEqual(values["Validation tasks"], "1")
+        self.assertEqual(values["Test tasks"], "2")
+        self.assertTrue(any("3.00×" in item.value for item in app.caption))
+        self.assertTrue(any("not strictly point-in-time" in item.value for item in app.caption))
+        self.assertTrue(any("Spark SQL → Parquet" in item.value for item in app.caption))
+        self.assertTrue(any("Spark MLlib" in item.value and "train" in item.value for item in app.caption))
+        policies = next(table.value for table in app.table if table.value.index.name == "Policy")
+        self.assertAlmostEqual(policies.loc["Selected threshold", "Net savings"], 28.8)
+        self.assertAlmostEqual(policies.loc["Flag all", "Net savings"], 27.2)
+        sensitivity = next(table.value for table in app.table if table.value.index.name == "Recovery")
+        self.assertAlmostEqual(sensitivity.loc["25%", "5%"], -0.2)
+        self.assertTrue(any("re-selected on validation" in item.value for item in app.caption))
+        next(item for item in app.number_input if item.label == "$ per core-hour").set_value(0.08).run()
+        policies = next(table.value for table in app.table if table.value.index.name == "Policy")
+        self.assertAlmostEqual(policies.loc["Flag all", "Net savings"], 54.4)
+        sensitivity = next(table.value for table in app.table if table.value.index.name == "Recovery")
+        self.assertAlmostEqual(sensitivity.loc["25%", "5%"], -0.2)
 
     def test_overview_and_model_are_available_without_predictions(self):
         self.make_run("without_predictions", predictions=False)

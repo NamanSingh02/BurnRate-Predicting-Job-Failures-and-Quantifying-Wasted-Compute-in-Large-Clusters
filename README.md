@@ -330,10 +330,14 @@ A browser tab opens (if not, go to the `http://localhost:8501` address it prints
 - **Overview:** see the project pipeline, the selected run's data and evaluation, and both its saved
   cost result and the interactive estimate. The interactive estimate uses requested CPU and the
   sidebar assumptions; the saved cost result may use measured CPU and its original assumptions.
+  Retry-aware runtime compares all unsuccessful attempts with final attempts only when recorded.
 - If test predictions aren't on this machine, the saved overview and model summaries remain available,
   but the interactive cost what-if needs that run's prediction files.
 - **Pipeline:** click a stage in the diagram to inspect independent samples and saved results. The processed-task
   stage can search up to 2 million raw events for one matching task; samples may be incomplete.
+- **Model:** see the chronological fit, validation and test counts and the user-history limitation.
+- **Cost what-if:** compare the selected threshold with flag-all under the sidebar assumptions. The
+  separate sensitivity table uses the saved run's CPU source and policy-selection procedure.
 - To stop the dashboard, click the Terminal window and press **Ctrl + C**.
 
 ### AWS class demo
