@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -30,7 +32,6 @@ class CloudStreamTests(unittest.TestCase):
         args = client.put_object.call_args.kwargs
         self.assertEqual(args["Bucket"], "test-bucket")
         self.assertEqual(args["Key"], "live/status.json")
-        import json
         payload = json.loads(args["Body"])
         self.assertEqual(payload["run"], "test-run")
         self.assertEqual(payload["state"], "running")
@@ -45,12 +46,29 @@ class CloudStreamTests(unittest.TestCase):
              mock.patch.object(cloud_stream, "ROOT", Path(temp)), \
              mock.patch.object(cloud_stream.subprocess, "Popen", side_effect=[scorer, replay]), \
              mock.patch.object(cloud_stream, "read_complete_csv",
-                               side_effect=[[], [{"tasks": "3000"}], []]), \
+                               side_effect=[[], [{"batch": "0", "tasks": "3000", "flagged": "12"}], []]), \
              mock.patch.object(cloud_stream, "publish") as publish, \
              mock.patch.object(cloud_stream.time, "sleep"), \
              mock.patch.object(cloud_stream.os, "killpg"):
-            cloud_stream.replay_cycle()
-        publish.assert_called_once_with("running", batches=[{"tasks": "3000"}], top=[])
+            progress = {"batches": [{"batch": 1, "tasks": "500", "flagged": "3"}],
+                        "top": [], "totals": {"batches": 1, "tasks": 500, "flagged": 3}}
+            cloud_stream.replay_cycle(progress)
+        self.assertEqual(progress["totals"], {"batches": 2, "tasks": 3500, "flagged": 15})
+        self.assertEqual([row["batch"] for row in progress["batches"]], [1, 2])
+        publish.assert_called_once_with("running", **progress)
+
+    def test_restores_progress_and_bounds_recent_batches(self):
+        batches = [{"batch": n, "tasks": "500", "flagged": "1"} for n in range(60)]
+        snapshot = {"run": "test-run", "batches": batches, "top": [{"risk": "0.9"}],
+                    "totals": {"batches": 60, "tasks": 30000, "flagged": 60}}
+        client = mock.Mock()
+        client.get_object.return_value = {"Body": io.BytesIO(json.dumps(snapshot).encode())}
+        with mock.patch.object(cloud_stream.boto3, "client", return_value=client):
+            progress = cloud_stream.load_progress()
+        self.assertEqual(progress["totals"], snapshot["totals"])
+        self.assertEqual(len(progress["batches"]), 50)
+        self.assertEqual(progress["batches"][0]["batch"], 10)
+        self.assertEqual(progress["top"], snapshot["top"])
 
 
 if __name__ == "__main__":

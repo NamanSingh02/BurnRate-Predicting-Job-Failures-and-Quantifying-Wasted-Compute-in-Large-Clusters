@@ -404,7 +404,8 @@ the GitHub OIDC provider before removing its stack.
 This **replays real events from the trace** as if they were arriving live. It isn't live Google data.
 On AWS, `deploy/aws-stream.yaml` runs one continuously repeating Spark replay for its configured
 run; the dashboard reads its latest snapshot from private S3. Select that run in the sidebar.
-Each cycle replays 3,000 test-window submissions; the displayed counts reset each cycle. The ECS
+Each cycle replays 3,000 test-window submissions. Totals include repeated events and remain available
+across navigation and service restarts; the chart shows the latest 50 batches. The ECS
 service and S3 requests incur charges continuously, even when nobody is viewing the dashboard.
 The stream starts automatically; viewers do not need to click a button.
 

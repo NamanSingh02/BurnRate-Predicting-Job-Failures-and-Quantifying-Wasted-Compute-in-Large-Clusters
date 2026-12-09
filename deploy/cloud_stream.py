@@ -13,6 +13,7 @@ import time
 import urllib.request
 
 import boto3
+from botocore.exceptions import ClientError
 
 from start_dashboard import extract_archive
 
@@ -31,6 +32,25 @@ def publish(state, **details):
         Bucket=BUCKET, Key=STATUS_KEY, Body=json.dumps(payload).encode(),
         ContentType="application/json",
     )
+
+
+def load_progress():
+    try:
+        response = boto3.client("s3").get_object(Bucket=BUCKET, Key=STATUS_KEY)
+    except ClientError as error:
+        if error.response["Error"]["Code"] not in ("NoSuchKey", "404"):
+            raise
+        response = None
+    snapshot = json.load(response["Body"]) if response else {}
+    if snapshot.get("run") != RUN:
+        snapshot = {}
+    rows = snapshot.get("batches", [])
+    totals = snapshot.get("totals", {
+        "batches": len(rows),
+        "tasks": sum(int(row["tasks"]) for row in rows),
+        "flagged": sum(int(row["flagged"]) for row in rows),
+    })
+    return {"batches": rows[-50:], "top": snapshot.get("top", []), "totals": totals}
 
 
 def download_events():
@@ -61,7 +81,7 @@ def read_complete_csv(path):
     return list(csv.DictReader(lines))
 
 
-def replay_cycle():
+def replay_cycle(progress):
     log = ROOT / "runs" / RUN / "stream_log.csv"
     top = ROOT / "runs" / RUN / "stream_top.csv"
     log.unlink(missing_ok=True)
@@ -81,6 +101,7 @@ def replay_cycle():
                 "--limit", "3000", "--batch", "500", "--every", "5", "--max_files", "10",
             ], start_new_session=True)
             deadline = time.monotonic() + 300
+            processed = 0
             while time.monotonic() < deadline:
                 if scorer.poll() is not None:
                     raise RuntimeError(f"Scorer exited unexpectedly: {scorer.returncode}")
@@ -88,8 +109,18 @@ def replay_cycle():
                     raise RuntimeError(f"Replay failed: {replay.returncode}")
                 rows = read_complete_csv(log)
                 tasks = sum(int(row["tasks"]) for row in rows)
-                if rows:
-                    publish("running", batches=rows, top=read_complete_csv(top))
+                if len(rows) < processed:
+                    raise RuntimeError("Scored batch log was unexpectedly truncated")
+                if len(rows) > processed:
+                    for row in rows[processed:]:
+                        progress["totals"]["batches"] += 1
+                        progress["totals"]["tasks"] += int(row["tasks"])
+                        progress["totals"]["flagged"] += int(row["flagged"])
+                        progress["batches"].append({**row, "batch": progress["totals"]["batches"]})
+                    progress["batches"] = progress["batches"][-50:]
+                    progress["top"] = read_complete_csv(top)
+                    publish("running", **progress)
+                    processed = len(rows)
                 if replay.poll() == 0 and tasks >= 3000:
                     return
                 time.sleep(5)
@@ -106,8 +137,10 @@ def replay_cycle():
 
 
 def main():
+    progress = None
     try:
-        publish("starting")
+        progress = load_progress()
+        publish("starting", **progress)
         with tempfile.TemporaryDirectory(prefix="burnrate-archive-") as temp:
             archive = Path(temp) / "run.zip"
             boto3.client("s3").download_file(BUCKET, os.environ["BURNRATE_S3_KEY"], str(archive))
@@ -117,9 +150,10 @@ def main():
                 raise FileNotFoundError(f"Saved run is missing {path}")
         download_events()
         while True:
-            replay_cycle()
+            replay_cycle(progress)
     except Exception as error:
-        publish("failed", error=f"{type(error).__name__}: {error}")
+        if progress is not None:
+            publish("failed", error=f"{type(error).__name__}: {error}", **progress)
         raise
 
 

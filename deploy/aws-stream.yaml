@@ -33,7 +33,9 @@ Resources:
                 Action: s3:GetObject
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/runs/burnrate.zip'
               - Effect: Allow
-                Action: s3:PutObject
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/live/status.json'
   StreamLogs:
     Type: AWS::Logs::LogGroup

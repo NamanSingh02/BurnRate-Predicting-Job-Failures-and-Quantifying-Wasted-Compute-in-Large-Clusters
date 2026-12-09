@@ -79,6 +79,7 @@ class DashboardOverviewTests(unittest.TestCase):
             "run": "with_predictions", "state": "running",
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "batches": [{"batch": "0", "tasks": "500", "flagged": "12"}],
+            "totals": {"batches": 20, "tasks": 10000, "flagged": 240},
             "top": [{"job_id": "42", "risk": "0.9"}],
         }
         client = mock.Mock()
@@ -87,7 +88,7 @@ class DashboardOverviewTests(unittest.TestCase):
              mock.patch("boto3.client", return_value=client):
             app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
         self.assertFalse(app.exception)
-        self.assertTrue(any(m.label == "Tasks scored" and m.value == "500" for m in app.metric))
+        self.assertTrue(any(m.label == "Tasks scored" and m.value == "10,000" for m in app.metric))
         self.assertEqual(client.get_object.call_args.kwargs["Key"], "live/status.json")
 
 
