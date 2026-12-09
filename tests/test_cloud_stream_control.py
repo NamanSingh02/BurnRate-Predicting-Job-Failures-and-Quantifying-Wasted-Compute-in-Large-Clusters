@@ -128,6 +128,35 @@ class CloudStreamControlTests(unittest.TestCase):
             self.assertTrue(control.start_replay("bucket"))
         ecs.run_task.assert_called_once()
 
+    def test_stops_running_replay(self):
+        s3, ecs = mock.Mock(), mock.Mock()
+        s3.get_object.return_value = {"Body": io.BytesIO(json.dumps({"task_arn": "task-1"}).encode())}
+        ecs.describe_tasks.return_value = {"failures": [], "tasks": [{"lastStatus": "RUNNING"}]}
+        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
+            self.assertTrue(control.stop_replay("bucket"))
+        ecs.stop_task.assert_called_once_with(cluster="default", task="task-1",
+                                              reason="Stopped from the BurnRate dashboard")
+
+    def test_stop_does_not_claim_to_stop_an_unassigned_or_stopped_task(self):
+        s3, ecs = mock.Mock(), mock.Mock()
+        s3.get_object.return_value = {"Body": io.BytesIO(b'{}')}
+        with mock.patch.object(control.boto3, "client", return_value=s3):
+            self.assertFalse(control.stop_replay("bucket"))
+        s3.get_object.return_value = {"Body": io.BytesIO(b'{"task_arn": "task-1"}')}
+        ecs.describe_tasks.return_value = {"failures": [], "tasks": [{"lastStatus": "STOPPED"}]}
+        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
+            self.assertFalse(control.stop_replay("bucket"))
+        ecs.stop_task.assert_not_called()
+
+    def test_stop_surfaces_unexpected_ecs_errors(self):
+        s3, ecs = mock.Mock(), mock.Mock()
+        s3.get_object.return_value = {"Body": io.BytesIO(b'{"task_arn": "task-1"}')}
+        ecs.describe_tasks.return_value = {"failures": [{"arn": "task-1", "reason": "OTHER"}], "tasks": []}
+        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
+            with self.assertRaisesRegex(RuntimeError, "Unable to check replay task"):
+                control.stop_replay("bucket")
+        ecs.stop_task.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -368,7 +368,7 @@ These are resource identifiers, not AWS keys. The role trusts only this reposito
 anyone who can push there can trigger deployments. The ignored local `.env` contains these
 non-secret values for this deployment; it is not read by GitHub Actions. Never put access keys in it.
 On each push, the workflow builds a new image and updates the service. Check the Actions run for
-success. It also builds the streaming image and starts one replay after deployment;
+success. It also builds the streaming image, but does not start a replay;
 create the `burnrate-stream` configuration with `deploy/aws-stream.yaml` before running the workflow.
 The stream stack requires the image URI, bucket, run ID, execution and control roles, subnets and
 security groups. The AWS
@@ -412,11 +412,11 @@ the GitHub OIDC provider before removing its stack.
 
 ### Live streaming demo
 This **replays real events from the trace** as if they were arriving live. It isn't live Google data.
-On AWS, one temporary Spark task automatically replays 3,000 test-window submissions after each
-dashboard deployment, then stops. Select the configured run in the sidebar and open **Live stream**
-to see its results. Use **Update replay** to start another task; the public dashboard permits anyone
-with its link to do this. Only one replay can run at a time, and each task has a ten-minute time limit.
-Compute and data-transfer charges apply while a task runs; the dashboard, S3 storage and requests
+On AWS, select the configured run in the sidebar and open **Live stream**. **Update replay**
+starts a shared Spark task that repeatedly replays 3,000 test-window submissions in batches.
+It continues until **Stop replay** is clicked, including when the page is closed. The public
+dashboard permits anyone with its link to start or stop it, and only one replay can run at a time.
+Compute and data-transfer charges apply for the entire time the task runs; the dashboard, S3 storage and requests
 incur their own charges. Totals include repeated events and remain available in S3 across navigation
 and task restarts; the chart shows the latest 50 batches. The latest nonempty replay sample is
 also saved per run under `live/runs/<run>.json` for the Pipeline tab.

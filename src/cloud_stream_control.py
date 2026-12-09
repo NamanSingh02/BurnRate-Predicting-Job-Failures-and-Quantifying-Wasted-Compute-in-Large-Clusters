@@ -1,4 +1,4 @@
-"""Start one bounded cloud replay and prevent overlapping requests."""
+"""Start and stop the shared cloud replay without overlapping requests."""
 
 import argparse
 from datetime import datetime, timezone
@@ -14,15 +14,19 @@ CLUSTER = "default"
 SERVICE = "burnrate-stream"
 
 
-def start_replay(bucket):
-    s3 = boto3.client("s3")
-    ecs = boto3.client("ecs")
+def read_control(s3, bucket):
     try:
-        current = s3.get_object(Bucket=bucket, Key=CONTROL_KEY)
+        return s3.get_object(Bucket=bucket, Key=CONTROL_KEY)
     except ClientError as error:
         if error.response["Error"]["Code"] not in ("NoSuchKey", "404"):
             raise
-        current = None
+        return None
+
+
+def start_replay(bucket):
+    s3 = boto3.client("s3")
+    ecs = boto3.client("ecs")
+    current = read_control(s3, bucket)
 
     now = datetime.now(timezone.utc)
     if current:
@@ -73,6 +77,30 @@ def start_replay(bucket):
     s3.put_object(Bucket=bucket, Key=CONTROL_KEY, Body=json.dumps(control).encode(),
                   ContentType="application/json", IfMatch=lease["ETag"])
     return started
+
+
+def stop_replay(bucket):
+    s3 = boto3.client("s3")
+    current = read_control(s3, bucket)
+    if current is None:
+        return False
+    control = json.load(current["Body"])
+    task = control.get("task_arn")
+    if not task:
+        return False
+    ecs = boto3.client("ecs")
+    result = ecs.describe_tasks(cluster=CLUSTER, tasks=[task])
+    missing = (not result["tasks"] and len(result["failures"]) == 1
+               and result["failures"][0].get("arn") == task
+               and result["failures"][0].get("reason") == "MISSING")
+    if missing:
+        return False
+    if result["failures"] or len(result["tasks"]) != 1:
+        raise RuntimeError(f"Unable to check replay task: {result['failures']}")
+    if result["tasks"][0]["lastStatus"] in ("STOPPED", "STOPPING"):
+        return False
+    ecs.stop_task(cluster=CLUSTER, task=task, reason="Stopped from the BurnRate dashboard")
+    return True
 
 
 if __name__ == "__main__":

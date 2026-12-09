@@ -26,6 +26,10 @@ EVENTS = ROOT / "data" / "raw" / "real" / "task_events"
 BASE = "https://storage.googleapis.com/clusterdata-2011-2"
 
 
+class ReplayStopped(Exception):
+    pass
+
+
 def publish(state, **details):
     payload = {"run": RUN, "state": state, "updated_at": datetime.now(timezone.utc).isoformat(), **details}
     s3 = boto3.client("s3")
@@ -146,11 +150,10 @@ def replay_cycle(progress):
 def main():
     progress = None
     try:
-        def timeout_handler(_signum, _frame):
-            raise TimeoutError("Cloud replay exceeded its ten-minute limit")
+        def stop_handler(_signum, _frame):
+            raise ReplayStopped()
 
-        signal.signal(signal.SIGALRM, timeout_handler)
-        signal.alarm(600)
+        signal.signal(signal.SIGTERM, stop_handler)
         progress = load_progress()
         publish("starting", **progress)
         with tempfile.TemporaryDirectory(prefix="burnrate-archive-") as temp:
@@ -161,14 +164,15 @@ def main():
             if not path.exists():
                 raise FileNotFoundError(f"Saved run is missing {path}")
         download_events()
-        replay_cycle(progress)
-        publish("completed", **progress)
+        while True:
+            replay_cycle(progress)
+    except ReplayStopped:
+        if progress is not None:
+            publish("stopped", **progress)
     except Exception as error:
         if progress is not None:
             publish("failed", error=f"{type(error).__name__}: {error}", **progress)
         raise
-    finally:
-        signal.alarm(0)
 
 
 if __name__ == "__main__":

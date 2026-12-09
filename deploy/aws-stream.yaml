@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Run bounded on-demand replays for the public BurnRate dashboard.
+Description: Run on-demand replays for the public BurnRate dashboard.
 Parameters:
   ImageUri:
     Type: String
@@ -77,6 +77,12 @@ Resources:
             Action: ecs:DescribeTasks
             Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/default/*'
           - Effect: Allow
+            Action: ecs:StopTask
+            Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/default/*'
+            Condition:
+              ArnEquals:
+                ecs:cluster: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/default'
+          - Effect: Allow
             Action: ecs:ListTasks
             Resource: '*'
             Condition:
@@ -110,6 +116,7 @@ Resources:
         - Name: stream
           Image: !Ref ImageUri
           Essential: true
+          StopTimeout: 90
           Environment:
             - Name: BURNRATE_S3_BUCKET
               Value: !Ref RunBucket

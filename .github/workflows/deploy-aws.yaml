@@ -73,6 +73,3 @@ jobs:
           done
           echo "::error::New image did not become active; check ECS deployment status and logs."
           exit 1
-      - name: Start one replay for the deployed dashboard
-        run: |
-          python src/cloud_stream_control.py --bucket "$S3_BUCKET"

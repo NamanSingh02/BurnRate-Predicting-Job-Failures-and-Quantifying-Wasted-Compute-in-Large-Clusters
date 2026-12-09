@@ -194,9 +194,11 @@ class DashboardOverviewTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BURNRATE_S3_BUCKET": "example"}), \
              mock.patch("boto3.client", return_value=client):
             app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
-            with mock.patch("cloud_stream_control.start_replay", return_value=True) as start:
+            with mock.patch("cloud_stream_control.start_replay", return_value=True) as start, \
+                 mock.patch("cloud_stream_control.stop_replay", return_value=True) as stop:
                 app.run()
                 start.assert_not_called()
+                stop.assert_not_called()
                 next(button for button in app.button if button.label == "05 · Historical replay").click().run()
                 replay = next(frame.value for frame in app.dataframe if "risk" in frame.value.columns)
                 self.assertEqual(replay.iloc[0]["job_id"], "42")
@@ -204,6 +206,8 @@ class DashboardOverviewTests(unittest.TestCase):
                 start.assert_not_called()
                 next(button for button in app.button if button.label == "Update replay").click().run()
                 start.assert_called_once_with("example")
+                next(button for button in app.button if button.label == "Stop replay").click().run()
+                stop.assert_called_once_with("example")
         self.assertFalse(app.exception)
         self.assertTrue(any(m.label == "Tasks scored" and m.value == "10,000" for m in app.metric))
         self.assertEqual(client.get_object.call_args.kwargs["Key"], "live/status.json")

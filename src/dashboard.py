@@ -595,7 +595,7 @@ with tab4:
     def live():
         if cloud_bucket:
             from botocore.exceptions import BotoCoreError, ClientError
-            from cloud_stream_control import start_replay
+            from cloud_stream_control import start_replay, stop_replay
             try:
                 snapshot = load_cloud_replay(cloud_bucket)
             except (BotoCoreError, ClientError) as error:
@@ -604,7 +604,8 @@ with tab4:
             if snapshot and snapshot["run"] != run:
                 st.info(f"The cloud replay uses run {snapshot['run']}. Select it in the sidebar.")
                 return
-            st.caption("The last results stay here. Updating starts a temporary AWS task.")
+            st.caption("Update starts a shared AWS task that repeats historical submissions until stopped. "
+                       "AWS charges continue while it runs, even if you close this page.")
             if st.button("Update replay", key="update_cloud_replay"):
                 try:
                     started = start_replay(cloud_bucket)
@@ -615,6 +616,16 @@ with tab4:
                         st.success("Replay requested. Results will update as batches are scored.")
                     else:
                         st.info("A replay is already running or a request is awaiting verification.")
+            if st.button("Stop replay", key="stop_cloud_replay"):
+                try:
+                    stopped = stop_replay(cloud_bucket)
+                except (BotoCoreError, ClientError, RuntimeError) as error:
+                    st.error(f"Could not stop the cloud replay: {error}")
+                else:
+                    if stopped:
+                        st.success("Stop requested. The last results will remain available.")
+                    else:
+                        st.info("No replay can be stopped yet; if it is starting, try again shortly.")
             if snapshot is None:
                 st.info("The cloud replay has not published a status yet.")
                 return
@@ -628,6 +639,8 @@ with tab4:
                 st.info("Cloud replay is starting; previous results remain visible.")
             elif snapshot["state"] == "completed":
                 st.caption("Replay completed. Results remain available until the next update.")
+            elif snapshot["state"] == "stopped":
+                st.caption("Replay stopped. Results remain available until the next update.")
             else:
                 st.caption("Cloud replay is scoring the test-window events.")
             s = pd.DataFrame(snapshot.get("batches", []))

@@ -79,7 +79,7 @@ class CloudStreamTests(unittest.TestCase):
         self.assertEqual(progress["batches"][0]["batch"], 10)
         self.assertEqual(progress["top"], snapshot["top"])
 
-    def test_worker_stops_after_one_replay(self):
+    def test_worker_repeats_until_stopped_and_persists_last_results(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "runs" / "test-run").mkdir(parents=True)
@@ -93,10 +93,16 @@ class CloudStreamTests(unittest.TestCase):
                  mock.patch.object(cloud_stream.boto3, "client"), \
                  mock.patch.object(cloud_stream, "extract_archive"), \
                  mock.patch.object(cloud_stream, "download_events"), \
-                 mock.patch.object(cloud_stream, "replay_cycle") as replay:
+                 mock.patch.object(cloud_stream.signal, "signal") as signal_handler, \
+                 mock.patch.object(cloud_stream, "replay_cycle",
+                                   side_effect=[None, None, cloud_stream.ReplayStopped()]) as replay:
                 cloud_stream.main()
-            replay.assert_called_once_with(progress)
-            self.assertEqual([call.args[0] for call in publish.call_args_list], ["starting", "completed"])
+            self.assertEqual(replay.call_count, 3)
+            self.assertEqual(signal_handler.call_args.args[0], cloud_stream.signal.SIGTERM)
+            with self.assertRaises(cloud_stream.ReplayStopped):
+                signal_handler.call_args.args[1](None, None)
+            self.assertEqual([call.args[0] for call in publish.call_args_list], ["starting", "stopped"])
+            self.assertEqual(publish.call_args.kwargs, progress)
 
 
 if __name__ == "__main__":
