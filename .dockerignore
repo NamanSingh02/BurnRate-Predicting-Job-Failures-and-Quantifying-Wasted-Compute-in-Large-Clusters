@@ -3,7 +3,10 @@
 !source-snapshot.tar
 !src/
 !src/**
+!stream/
+!stream/**
 !deploy/
 !deploy/start_dashboard.py
 !deploy/cloud_training.py
+!deploy/cloud_stream.py
 !deploy/run_archives.py

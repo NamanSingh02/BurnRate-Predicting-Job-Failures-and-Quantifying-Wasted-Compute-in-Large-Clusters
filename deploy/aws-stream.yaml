@@ -1,0 +1,85 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Continuously replay one saved run for the public BurnRate dashboard.
+Parameters:
+  ImageUri:
+    Type: String
+  RunBucket:
+    Type: String
+  RunId:
+    Type: String
+  ExecutionRoleArn:
+    Type: String
+  Subnets:
+    Type: List<AWS::EC2::Subnet::Id>
+  SecurityGroups:
+    Type: List<AWS::EC2::SecurityGroup::Id>
+Resources:
+  StreamRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReplaySavedRun
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/runs/burnrate.zip'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/live/status.json'
+  StreamLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /burnrate/stream
+      RetentionInDays: 14
+  StreamTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: burnrate-stream
+      Cpu: '2048'
+      Memory: '8192'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !GetAtt StreamRole.Arn
+      ContainerDefinitions:
+        - Name: stream
+          Image: !Ref ImageUri
+          Essential: true
+          Environment:
+            - Name: BURNRATE_S3_BUCKET
+              Value: !Ref RunBucket
+            - Name: BURNRATE_S3_KEY
+              Value: runs/burnrate.zip
+            - Name: BURNRATE_STREAM_RUN
+              Value: !Ref RunId
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref StreamLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: stream
+  StreamService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: burnrate-stream
+      Cluster: default
+      LaunchType: FARGATE
+      DesiredCount: 1
+      DeploymentConfiguration:
+        MaximumPercent: 100
+        MinimumHealthyPercent: 0
+      TaskDefinition: !Ref StreamTask
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref Subnets
+          SecurityGroups: !Ref SecurityGroups

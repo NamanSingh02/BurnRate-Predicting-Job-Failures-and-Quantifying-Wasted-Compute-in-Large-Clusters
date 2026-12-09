@@ -61,6 +61,11 @@ Resources:
                   - ecs:DescribeExpressGatewayService
                 Resource: !Ref ServiceArn
               - Effect: Allow
+                Action:
+                  - ecs:UpdateService
+                  - ecs:DescribeServices
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/default/burnrate-stream'
+              - Effect: Allow
                 Action: ecs:RegisterTaskDefinition
                 Resource: '*'
               - Effect: Allow

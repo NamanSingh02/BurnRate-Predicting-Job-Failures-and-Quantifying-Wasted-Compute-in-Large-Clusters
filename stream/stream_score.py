@@ -60,7 +60,9 @@ def main(a):
         pd.DataFrame([row]).to_csv(log, mode="a", header=not os.path.exists(log), index=False)
         print(f"\n=== batch {bid}: {row['tasks']} tasks, {row['flagged']} flagged ({row['flag_pct']}%) at threshold {thr:.2f}")
         top = pdf.sort_values("risk", ascending=False).head(10)
-        top.round(3).to_csv(top_csv, index=False)
+        tmp_top = top_csv + ".tmp"
+        top.round(3).to_csv(tmp_top, index=False)
+        os.replace(tmp_top, top_csv)
         print(top.head(5).to_string(index=False))
 
     q = (scored.writeStream.foreachBatch(handle)
