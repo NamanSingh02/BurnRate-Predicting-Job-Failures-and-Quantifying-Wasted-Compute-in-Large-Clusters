@@ -63,7 +63,33 @@ class DashboardOverviewTests(unittest.TestCase):
         threshold = next(item for item in app.slider if item.label.startswith("Flag a task"))
         threshold.set_value(0.9).run()
         flagged = next(item.value for item in app.metric if item.label == "Tasks flagged")
-        self.assertEqual(flagged, "0%")
+        self.assertEqual(flagged, "50.0%")
+        flagged = [item.value for item in app.metric if item.label == "Tasks flagged"]
+        self.assertEqual(flagged, ["50.0%", "0.0%"])
+        precision = [item.value for item in app.metric if item.label == "Precision"]
+        self.assertEqual(precision, ["100.0%", "n/a"])
+
+    def test_confusion_matrix_uses_saved_threshold_and_scenario_shows_overhead(self):
+        self.make_run("with_predictions", predictions=True)
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+        self.assertFalse(app.exception)
+        matrix = app.table[0].value
+        self.assertEqual(matrix.loc["Flagged", "Actually failed or evicted"], 1)
+        self.assertEqual(matrix.loc["Flagged", "Actually not labeled as failed or evicted"], 0)
+        self.assertEqual(matrix.loc["Not flagged", "Actually not labeled as failed or evicted"], 1)
+        values = {metric.label: metric.value for metric in app.metric}
+        self.assertEqual(values["Waste avoided"], "$32")
+        self.assertEqual(values["Intervention overhead"], "$3")
+        self.assertEqual(values["Net savings"], "$29")
+        policies = next(table.value for table in app.table if table.value.index.name == "Policy")
+        self.assertAlmostEqual(policies.loc["Selected threshold", "Net savings"], 28.8)
+        self.assertAlmostEqual(policies.loc["Flag all", "Net savings"], 27.2)
+        self.assertEqual(policies.loc["Flag none", "Net savings"], 0)
+        threshold = next(item for item in app.slider if item.label.startswith("Flag a task"))
+        threshold.set_value(0.1).run()
+        self.assertEqual(app.table[0].value.loc["Flagged", "Actually failed or evicted"], 1)
+        self.assertEqual(app.table[0].value.loc["Flagged", "Actually not labeled as failed or evicted"], 0)
+        self.assertTrue(any("flags every test task" in item.value for item in app.warning))
 
     def test_overview_and_model_are_available_without_predictions(self):
         self.make_run("without_predictions", predictions=False)
@@ -72,6 +98,73 @@ class DashboardOverviewTests(unittest.TestCase):
         self.assertTrue(any("Test predictions are not available" in item.value for item in app.warning))
         self.assertTrue(any(item.label == "Labeled tasks" and item.value == "2" for item in app.metric))
         self.assertEqual(len(app.dataframe), 1)
+        self.assertTrue(any("raw input files recorded for this run are not available" in item.value
+                            for item in app.info))
+        self.assertTrue(any("processed task table is not available" in item.value for item in app.info))
+
+    def test_pipeline_shows_bounded_real_samples_from_each_available_stage(self):
+        self.make_run("pipeline_samples", predictions=True)
+        run = Path("runs") / "pipeline_samples"
+        config = json.loads((run / "config.json").read_text())
+        config["events"] = str(Path("events") / "*.csv")
+        (run / "config.json").write_text(json.dumps(config))
+        Path("events").mkdir()
+        rows = [[1000 + i, 0, 42, 0 if i == 1 else i, 0, 1 if i == 1 else 0,
+                 "user", 1, 2, 0.5, 0.2, 0.1, 0]
+                for i in range(12)]
+        pd.DataFrame(rows).to_csv(Path("events") / "part.csv", index=False, header=False)
+        task_path = Path("data") / "processed" / "pipeline_samples" / "tasks"
+        task_path.mkdir()
+        pd.DataFrame({"task_id": ["42-0"], "job_id": [42], "task_index": [0],
+                      "n_attempts": [2], "label": [1],
+                      "wasted_runtime_sec": [12.5]}).to_parquet(task_path / "part.parquet")
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+        self.assertFalse(app.exception)
+        frames = [frame.value for frame in app.dataframe]
+        events = next(frame for frame in frames if "event_name" in frame.columns)
+        tasks = next(frame for frame in frames if "n_attempts" in frame.columns)
+        predictions = next(frame for frame in frames if "predicted_risk" in frame.columns)
+        self.assertEqual(len(events), 8)
+        self.assertEqual(events.iloc[0]["event_name"], "SUBMIT")
+        self.assertEqual(tasks.iloc[0]["wasted_runtime_sec"], 12.5)
+        self.assertEqual(predictions.iloc[0]["predicted_risk"], 0.8)
+        self.assertIn("observed_label", predictions.columns)
+        self.assertTrue(any("independent examples" in item.value for item in app.markdown))
+        next(button for button in app.button if button.label == "Find matching raw events").click().run()
+        self.assertFalse(app.exception)
+        matched = next(frame.value for frame in app.dataframe
+                       if "event_name" in frame.value.columns and "priority" not in frame.value.columns)
+        self.assertEqual(matched["event_name"].tolist(), ["SUBMIT", "SCHEDULE"])
+        self.assertTrue(any("alongside the same processed task" in item.value for item in app.caption))
+
+    def test_sensitivity_and_best_model_come_from_saved_run(self):
+        self.make_run("sensitivity_example", predictions=True)
+        run = Path("runs") / "sensitivity_example"
+        metrics = json.loads((run / "metrics.json").read_text())
+        metrics["n_val"] = 1
+        metrics["baseline_user_rate"] = {"auc_roc": 0.9, "auc_pr": 0.85}
+        (run / "metrics.json").write_text(json.dumps(metrics))
+        pd.DataFrame({"recovery": [0.25, 0.5], "overhead": [0.05, 0.05],
+                      "net_savings_share_of_waste": [-0.2, 0.1]}).to_csv(run / "sensitivity.csv", index=False)
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("User-rate baseline (0.850)" in item.value for item in app.info))
+        sensitivity = next(table.value for table in app.table if table.value.index.name == "Recovery")
+        self.assertAlmostEqual(sensitivity.loc["25%", "5%"], -0.2)
+        self.assertAlmostEqual(sensitivity.loc["50%", "5%"], 0.1)
+
+    def test_nearly_all_flagged_is_not_displayed_as_all(self):
+        self.make_run("nearly_all", predictions=True)
+        path = Path("data") / "processed" / "nearly_all" / "test_preds" / "part.parquet"
+        pd.DataFrame({
+            "label": [1] * 10001, "prob": [0.8] * 10000 + [0.1], "cpu_req": [0.5] * 10001,
+            "runtime_sec": [1] * 10001, "wasted_runtime_sec": [1] * 10001,
+        }).to_parquet(path)
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+        self.assertFalse(app.exception)
+        flagged = [item.value for item in app.metric if item.label == "Tasks flagged"]
+        self.assertEqual(flagged, ["<100%", "<100%"])
+        self.assertFalse(any("every test task" in item.value for item in app.warning))
 
     def test_cloud_stream_displays_shared_scoring_results(self):
         self.make_run("with_predictions", predictions=True)
@@ -94,7 +187,19 @@ class DashboardOverviewTests(unittest.TestCase):
                 start.assert_called_once_with("example")
         self.assertFalse(app.exception)
         self.assertTrue(any(m.label == "Tasks scored" and m.value == "10,000" for m in app.metric))
+        self.assertTrue(any("Last status update:" in item.value for item in app.caption))
         self.assertEqual(client.get_object.call_args.kwargs["Key"], "live/status.json")
+
+    def test_local_replay_displays_file_update_without_claiming_scorer_is_running(self):
+        self.make_run("with_predictions", predictions=True)
+        (Path("runs") / "with_predictions" / "stream_log.csv").write_text(
+            "batch,tasks,flagged\n0,2,1\n", encoding="utf-8"
+        )
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("does not indicate whether the scorer is running" in item.value
+                            for item in app.caption))
+        self.assertTrue(any("may include repeated events" in item.value for item in app.caption))
 
 
 if __name__ == "__main__":
