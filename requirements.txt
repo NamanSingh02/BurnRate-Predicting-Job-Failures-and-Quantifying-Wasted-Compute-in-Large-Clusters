@@ -5,5 +5,6 @@ pyarrow
 scikit-learn
 matplotlib
 streamlit
+boto3
 # optional, only for the Kafka version of the streaming demo
 kafka-python

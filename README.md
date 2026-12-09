@@ -331,6 +331,45 @@ A browser tab opens (if not, go to the `http://localhost:8501` address it prints
   Run the pipeline yourself (section 7), then pick your own run.
 - To stop the dashboard, click the Terminal window and press **Ctrl + C**.
 
+### AWS class demo
+
+The AWS deployment uses the saved ZIP in a private S3 bucket; the dashboard does not retrain.
+`deploy/aws-resources.yaml` creates the bucket, ECR repository and ECS roles;
+`deploy/aws-service.yaml` creates a public HTTPS ECS Express Mode service;
+`deploy/aws-github.yaml` creates a GitHub OIDC deployment role.
+Running the service and its load balancer incurs charges until they are deleted.
+The deployment uses only the saved issue-8 run, and the optional live-scoring demo is not configured.
+The dashboard's cost what-if uses requested CPU, not the measured-usage cost from the saved cost step.
+
+To enable deployment on pushes to `main`, a repository administrator must merge
+`.github/workflows/deploy-aws.yaml` and the Docker/deployment files, then create these
+**Settings > Secrets and variables > Actions > Variables** values:
+
+| Variable | Value |
+|---|---|
+| `BURNRATE_DEPLOY_ROLE_ARN` | `DeployRoleArn` from the `burnrate-demo-github` stack |
+| `BURNRATE_ECR_URI` | `RepositoryUri` from the `burnrate-demo-storage` stack |
+| `BURNRATE_SERVICE_ARN` | `ServiceArn` from the `burnrate-demo-service` stack |
+| `BURNRATE_S3_BUCKET` | `Bucket` from the `burnrate-demo-storage` stack |
+
+These are resource identifiers, not AWS keys. The role trusts only this repository's `main` branch;
+anyone who can push there can trigger deployments. The ignored local `.env` contains these
+non-secret values for this deployment; it is not read by GitHub Actions. Never put access keys in it.
+On each push, the workflow builds a new image and updates the service. Check the Actions run for
+success. The AWS templates create the initial service; the workflow updates its image directly, so
+subsequent CloudFormation updates must use the current image URI to avoid rolling it back.
+Uploading a replacement ZIP to `runs/burnrate.zip` does not itself restart the service; run the
+workflow or deploy a new revision to load it.
+
+After the demo, delete the service stack to stop the service and load-balancer charges:
+```powershell
+aws cloudformation delete-stack --stack-name burnrate-demo-service --region us-east-1
+aws cloudformation wait stack-delete-complete --stack-name burnrate-demo-service --region us-east-1
+```
+Also disable the GitHub workflow. The S3 bucket, ECR images, and GitHub role remain and may incur
+storage charges; remove them separately when no longer needed. Check whether other projects use
+the GitHub OIDC provider before removing its stack.
+
 ### Live streaming demo
 This **replays real events from the trace** as if they were arriving live. It isn't live Google data.
 Open **two** Terminal windows, both in the project folder with `source .venv/bin/activate` done.
