@@ -1,9 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: GitHub Actions OIDC access for updating the BurnRate demo.
 Parameters:
-  GitHubRepository:
+  GitHubSubject:
     Type: String
-    Default: NamanSingh02/BurnRate-Predicting-Job-Failures-and-Quantifying-Wasted-Compute-in-Large-Clusters
+    Description: Exact GitHub OIDC subject for the repository's main branch.
+    Default: repo:NamanSingh02@103762464/BurnRate-Predicting-Job-Failures-and-Quantifying-Wasted-Compute-in-Large-Clusters@1436386592:ref:refs/heads/main
   RepositoryArn:
     Type: String
   ServiceArn:
@@ -32,7 +33,7 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepository}:ref:refs/heads/main'
+                token.actions.githubusercontent.com:sub: !Ref GitHubSubject
       Policies:
         - PolicyName: DeployBurnRate
           PolicyDocument:
