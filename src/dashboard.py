@@ -322,7 +322,6 @@ with pipeline:
         branches[index - 3].button(f"{index + 1:02d} · {name}", key=f"stage_button_{run}_{index}",
                                    on_click=select_pipeline_stage, args=(stage_key, name),
                                    type="primary" if stage == name else "secondary", width="stretch")
-    st.badge("Implemented workflow. HDFS and Kafka were not used in this run.", color="primary")
     stage_details = {
         "Raw events": ("Trace CSV", "Event rows", ds.get("events_total")),
         "Processed tasks": ("Event rows", "Attempts and labeled task lifecycles", ds.get("tasks")),
