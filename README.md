@@ -324,26 +324,28 @@ source .venv/bin/activate
 streamlit run src/dashboard.py
 ```
 A browser tab opens (if not, go to the `http://localhost:8501` address it prints).
-- **Sidebar → Run:** choose which run to show (newest first). "All runs" shows `runs/index.csv`.
-- **Sidebar → cost assumptions:** move the sliders to see how the dollar results change.
+- **Sidebar → Run:** choose which run to show. The slides run is selected when available; otherwise
+  the newest run is selected. "All runs" shows `runs/index.csv`.
+- **Sidebar → Cost assumptions:** change the sliders and illustrative price preset to see
+  how the dollar results change.
   These are scenario assumptions, not measurements; state them when presenting. This applies to
   both local and cloud dashboards: estimated trace costs and savings are not actual AWS bills.
 - **Tabs:** Overview, Pipeline, Model, Cost what-if (pick a threshold, see precision / recall / savings),
   Historical replay.
 - **Overview:** see the project pipeline, the selected run's data and evaluation, and both its saved
   cost result and the interactive estimate. The interactive estimate uses requested CPU and the
-  sidebar assumptions; the saved cost result may use measured CPU and its original assumptions.
+  interactive cost assumptions; the saved cost result may use measured CPU and its original assumptions.
 - If test predictions aren't on this machine, the saved overview and model summaries remain available,
   but the interactive cost what-if needs that run's prediction files.
-- The Pipeline tab shows small independent samples from the configured raw event files, processed
+- The Pipeline tab's stage selector shows small independent samples from the configured raw event files, processed
   tasks, and test predictions when available. It can also search up to 2 million raw rows for events
   matching one processed-task example; the samples may be incomplete. It does not rerun Spark or train
   a model.
 - The Model tab's confusion matrix uses the saved run threshold (validation-selected when recorded).
-  The cost slider explores a separate test-window scenario; its test-optimized threshold is illustrative,
-  not a deployment choice.
-- Cost what-if compares the selected threshold with flag-all and flag-none using requested CPU and
-  current assumptions. The separate sensitivity table uses the saved run's CPU source and scenarios.
+  The cost sliders explore separate test-window scenarios, not deployment choices.
+- Cost what-if compares a threshold and top-risk shares with flag-all, flag-none and a hindsight-only
+  oracle using requested CPU and current assumptions. Ties in risk scores are broken in saved row order.
+  The separate sensitivity table uses the saved run's CPU source and scenarios.
 - Historical replay shows saved replay results and their last update time. Replayed counts can include
   repeated events; a flagged task is a prediction, not a confirmed failure.
 - To stop the dashboard, click the Terminal window and press **Ctrl + C**.
