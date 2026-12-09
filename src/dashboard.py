@@ -333,6 +333,10 @@ with tab4:
         batch_count = totals.get("batches", len(s))
         task_count = totals.get("tasks", s.tasks.sum())
         flagged_count = totals.get("flagged", s.flagged.sum())
+        if cloud_bucket and totals:
+            s["batch"] = range(int(batch_count) - len(s) + 1, int(batch_count) + 1)
+        else:
+            s["batch"] = pd.to_numeric(s["batch"])
         c = st.columns(3)
         c[0].metric("Batches scored", batch_count)
         c[1].metric("Tasks scored", f"{task_count:,}")
