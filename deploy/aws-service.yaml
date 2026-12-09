@@ -1,0 +1,43 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Public BurnRate dashboard backed by a saved run in private S3 storage.
+Parameters:
+  ImageUri:
+    Type: String
+  RunBucket:
+    Type: String
+  RunObjectKey:
+    Type: String
+    Default: runs/burnrate.zip
+  ExecutionRoleArn:
+    Type: String
+  TaskRoleArn:
+    Type: String
+  InfrastructureRoleArn:
+    Type: String
+Resources:
+  Dashboard:
+    Type: AWS::ECS::ExpressGatewayService
+    Properties:
+      ServiceName: burnrate-demo
+      Cpu: '1024'
+      Memory: '2048'
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref TaskRoleArn
+      InfrastructureRoleArn: !Ref InfrastructureRoleArn
+      HealthCheckPath: /_stcore/health
+      PrimaryContainer:
+        Image: !Ref ImageUri
+        ContainerPort: 8501
+        Environment:
+          - Name: BURNRATE_S3_BUCKET
+            Value: !Ref RunBucket
+          - Name: BURNRATE_S3_KEY
+            Value: !Ref RunObjectKey
+      ScalingTarget:
+        MinTaskCount: 1
+        MaxTaskCount: 1
+Outputs:
+  ServiceArn:
+    Value: !GetAtt Dashboard.ServiceArn
+  Endpoint:
+    Value: !GetAtt Dashboard.Endpoint

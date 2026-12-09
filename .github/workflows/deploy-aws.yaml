@@ -1,0 +1,71 @@
+name: Deploy dashboard to AWS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: burnrate-aws-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: us-east-1
+      REPOSITORY_URI: ${{ vars.BURNRATE_ECR_URI }}
+      SERVICE_ARN: ${{ vars.BURNRATE_SERVICE_ARN }}
+      S3_BUCKET: ${{ vars.BURNRATE_S3_BUCKET }}
+      DEPLOY_ROLE_ARN: ${{ vars.BURNRATE_DEPLOY_ROLE_ARN }}
+      S3_KEY: runs/burnrate.zip
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate deployment configuration
+        run: |
+          test -n "$REPOSITORY_URI"
+          test -n "$SERVICE_ARN"
+          test -n "$S3_BUCKET"
+          test -n "$DEPLOY_ROLE_ARN"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test saved-run loading
+        run: |
+          python -m pip install boto3
+          python -m unittest discover -s tests -p test_saved_run_archive.py -v
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.BURNRATE_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push dashboard image
+        run: |
+          docker build --tag "$REPOSITORY_URI:$GITHUB_SHA" .
+          docker push "$REPOSITORY_URI:$GITHUB_SHA"
+      - name: Deploy and wait for the new image
+        run: |
+          container=$(jq -n --arg image "$REPOSITORY_URI:$GITHUB_SHA" \
+            --arg bucket "$S3_BUCKET" --arg key "$S3_KEY" \
+            '{image:$image,containerPort:8501,environment:[{name:"BURNRATE_S3_BUCKET",value:$bucket},{name:"BURNRATE_S3_KEY",value:$key}]}')
+          aws ecs update-express-gateway-service --region "$AWS_REGION" \
+            --service-arn "$SERVICE_ARN" --primary-container "$container"
+          for attempt in $(seq 1 80); do
+            service=$(aws ecs describe-express-gateway-service \
+              --region "$AWS_REGION" --service-arn "$SERVICE_ARN")
+            if echo "$service" | jq -e --arg image "$REPOSITORY_URI:$GITHUB_SHA" \
+              '.service.status.statusCode == "ACTIVE" and
+               .service.targetConfiguration == null and
+               (.service.activeConfigurations | length) == 1 and
+               .service.activeConfigurations[0].primaryContainer.image == $image' > /dev/null; then
+              echo "New image is active."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::New image did not become active; check ECS deployment status and logs."
+          exit 1

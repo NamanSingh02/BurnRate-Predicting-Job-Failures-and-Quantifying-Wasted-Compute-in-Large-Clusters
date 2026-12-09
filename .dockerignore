@@ -1,0 +1,6 @@
+*
+!requirements.txt
+!src/
+!src/**
+!deploy/
+!deploy/start_dashboard.py
