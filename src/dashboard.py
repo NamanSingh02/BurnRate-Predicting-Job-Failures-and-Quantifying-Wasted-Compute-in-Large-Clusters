@@ -290,11 +290,10 @@ with tab4:
             age = (datetime.now(timezone.utc) - updated).total_seconds()
             if snapshot["state"] == "failed":
                 st.error(f"Cloud replay failed: {snapshot.get('error', 'unknown error')}")
-                return
-            if age > 90:
+            elif age > 90:
                 st.warning(f"Cloud replay status is stale (last updated {int(age)} seconds ago).")
             elif snapshot["state"] == "starting":
-                st.info("Cloud replay is starting; the first batch may take a few minutes.")
+                st.info("Cloud replay is starting; previous results remain visible.")
             else:
                 st.caption("Cloud replay runs automatically and repeats the test-window events.")
             s = pd.DataFrame(snapshot.get("batches", []))
@@ -312,11 +311,18 @@ with tab4:
             return
         s["tasks"] = pd.to_numeric(s["tasks"])
         s["flagged"] = pd.to_numeric(s["flagged"])
+        totals = snapshot.get("totals", {}) if cloud_bucket else {}
+        batch_count = totals.get("batches", len(s))
+        task_count = totals.get("tasks", s.tasks.sum())
+        flagged_count = totals.get("flagged", s.flagged.sum())
         c = st.columns(3)
-        c[0].metric("Batches scored", len(s))
-        c[1].metric("Tasks scored", f"{s.tasks.sum():,}")
-        c[2].metric("Tasks flagged", f"{s.flagged.sum():,}", f"{s.flagged.sum() / s.tasks.sum():.0%} of tasks")
-        st.caption("Counts cover the latest scored replay cycle.")
+        c[0].metric("Batches scored", batch_count)
+        c[1].metric("Tasks scored", f"{task_count:,}")
+        c[2].metric("Tasks flagged", f"{flagged_count:,}", f"{flagged_count / task_count:.0%} of tasks")
+        if cloud_bucket and totals:
+            st.caption("Totals include repeated replayed events; the chart shows the latest 50 batches.")
+        else:
+            st.caption("Counts cover the available replay batches.")
         st.bar_chart(s.set_index("batch")[["flagged"]], color="#f87171")
         if not top.empty:
             st.write("Riskiest tasks in the latest batch")
