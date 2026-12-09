@@ -3,13 +3,14 @@
 Reads only files the pipeline already wrote: runs/<run>/ (small, in git) and
 data/processed/<run>/ (large, local only). No Spark needed. Pick the run in the sidebar.
 """
-import json, os, sys
+import glob, json, os, sys
 from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import streamlit as st
 sys.path.insert(0, os.path.dirname(__file__))
-from common import RUNS_DIR, list_runs, run_paths
+from common import EVENT_COLS, EVENT_NAMES, RUNS_DIR, list_runs, run_paths
 
 st.set_page_config(page_title="BurnRate", page_icon="📊", layout="wide")
 
@@ -47,6 +48,12 @@ st.markdown("""
     [data-testid="stTabs"] [role="tab"][aria-selected="true"] {
         color: color-mix(in srgb, currentColor 55%, #00a6a6);
     }
+    .br-flow-arrow { display: block; text-align: center; font-weight: bold; }
+    .br-flow-arrow::after { content: "→"; }
+    .br-arrow { text-align: center; padding: .3rem; font-weight: bold; }
+    @media (max-width: 640px) {
+        .br-flow-arrow::after { content: "↓"; }
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -64,6 +71,62 @@ def load(run):
 def read_json(path):
     with open(path, encoding="utf-8") as file:
         return json.load(file)
+
+
+def select_pipeline_stage(key, stage):
+    """Keep the selected pipeline stage for the current run."""
+    st.session_state[key] = stage
+
+
+def sample_raw_events(pattern, limit=8):
+    """Read a small sample from the first available local event file."""
+    if not pattern or "://" in pattern:
+        return None, None
+    files = sorted(path for path in glob.glob(pattern) if os.path.isfile(path))
+    if not files:
+        return None, None
+    columns = ["time", "job_id", "task_index", "event_type", "priority", "cpu_req", "ram_req"]
+    sample = pd.read_csv(files[0], header=None, names=EVENT_COLS, usecols=columns, nrows=limit)
+    sample.insert(sample.columns.get_loc("event_type") + 1, "event_name",
+                  sample["event_type"].map(EVENT_NAMES).fillna("Unknown"))
+    return files[0], sample
+
+
+def sample_parquet(path, columns, limit=8):
+    """Read a bounded sample of available columns from one Parquet file."""
+    files = sorted(glob.glob(os.path.join(path, "*.parquet")))
+    if not files:
+        return None
+    parquet = pq.ParquetFile(files[0])
+    available = [column for column in columns if column in parquet.schema_arrow.names]
+    if not available:
+        return pd.DataFrame()
+    batch = next(parquet.iter_batches(batch_size=limit, columns=available), None)
+    return batch.to_pandas() if batch is not None else pd.DataFrame(columns=available)
+
+
+def matching_events(pattern, job_id, task_index, scan_limit=2_000_000, result_limit=200):
+    """Find a bounded set of raw events for one processed task."""
+    files = sorted(path for path in glob.glob(pattern) if os.path.isfile(path)) if pattern and "://" not in pattern else []
+    columns = ["time", "job_id", "task_index", "event_type"]
+    found, scanned, matched = [], 0, 0
+    for path in files:
+        remaining = scan_limit - scanned
+        if remaining <= 0:
+            break
+        for chunk in pd.read_csv(path, header=None, names=EVENT_COLS, usecols=columns,
+                                 dtype={"job_id": "Int64", "task_index": "Int64"},
+                                 nrows=remaining, chunksize=50000):
+            scanned += len(chunk)
+            rows = chunk[(chunk.job_id == job_id) & (chunk.task_index == task_index)]
+            matched += len(rows)
+            if sum(len(part) for part in found) < result_limit:
+                found.append(rows.head(result_limit - sum(len(part) for part in found)))
+    events = pd.concat(found, ignore_index=True) if found else pd.DataFrame(columns=columns)
+    if not events.empty:
+        events = events.sort_values("time").reset_index(drop=True)
+        events["event_name"] = events.event_type.map(EVENT_NAMES).fillna("Unknown")
+    return events, scanned, matched, bool(files)
 
 
 runs = [r for r in list_runs() if os.path.exists(run_paths(r)["metrics"])]
@@ -110,7 +173,7 @@ if preds is not None:
     d["usd"] = usd_per_sec * d.runtime_sec
     d["waste_usd"] = usd_per_sec * d.get("wasted_runtime_sec", d.runtime_sec.where(d.label == 1, 0.0))
 
-tab1, tab2, tab3, tab4 = st.tabs(["Overview", "Model", "Cost what-if", "Live stream"])
+tab1, pipeline, tab2, tab3, tab4 = st.tabs(["Overview", "Pipeline", "Model", "Cost what-if", "Live stream"])
 
 with tab1:
     st.markdown('<div class="br-kicker">01 / Project overview</div>', unsafe_allow_html=True)
@@ -206,6 +269,148 @@ with tab1:
         st.write(f"Label definition: {ds.get('label_definition', 'not recorded')} · "
                  f"Created: {cfg.get('created', 'not recorded')}")
         st.write(f"Input pattern: {cfg.get('events') or 'not recorded'}")
+
+with pipeline:
+    st.badge(f"Run: {run}", color="primary")
+    st.markdown('<div class="br-kicker">Pipeline / From data to decisions</div>', unsafe_allow_html=True)
+    st.header("Follow the data through BurnRate")
+    st.write("Select a stage in the diagram. Independent examples, not the same tasks tracked end to end.")
+    stages = ["Raw events", "Processed tasks", "Predictions", "Cost analysis", "Historical replay"]
+    stage_key = f"stage_{run}"
+    if stage_key not in st.session_state:
+        st.session_state[stage_key] = stages[0]
+    stage = st.session_state[stage_key]
+    flow = st.columns([1, 0.1, 1, 0.1, 1], vertical_alignment="center")
+    for index, name in enumerate(stages[:3]):
+        flow[index * 2].button(f"{index + 1:02d} · {name}", key=f"stage_button_{run}_{index}",
+                               on_click=select_pipeline_stage, args=(stage_key, name),
+                               type="primary" if stage == name else "secondary", width="stretch")
+        if index < 2:
+            flow[index * 2 + 1].markdown('<span class="br-flow-arrow" aria-hidden="true"></span>',
+                                          unsafe_allow_html=True)
+    st.markdown('<div class="br-arrow">↓ Separate analyses ↓</div>', unsafe_allow_html=True)
+    branches = st.columns(2)
+    for index, name in enumerate(stages[3:], start=3):
+        branches[index - 3].button(f"{index + 1:02d} · {name}", key=f"stage_button_{run}_{index}",
+                                   on_click=select_pipeline_stage, args=(stage_key, name),
+                                   type="primary" if stage == name else "secondary", width="stretch")
+    st.badge("Implemented workflow. HDFS and Kafka were not used in this run.", color="primary")
+    stage_details = {
+        "Raw events": ("Trace CSV", "Event rows", ds.get("events_total")),
+        "Processed tasks": ("Event rows", "Attempts and labeled task lifecycles", ds.get("tasks")),
+        "Predictions": ("Submission-time features and model", "Test risk scores and outcomes", None),
+        "Cost analysis": ("Predictions and task CPU", "Saved intervention scenario", None),
+        "Historical replay": ("Recorded submission events and model", "Scored batches", None),
+    }
+    source, output, count = stage_details[stage]
+    st.caption(f"Input: {source} · Output: {output} · Run summary rows: "
+               + (f"{count:,}" if count is not None else "not recorded"))
+
+    if stage == "Raw events":
+        st.write("Each input row is an event such as SUBMIT, SCHEDULE, EVICT, FAIL or FINISH. "
+                 "A task can have multiple events.")
+        event_file, events = sample_raw_events(cfg.get("events"))
+        if events is None:
+            st.info("The raw input files recorded for this run are not available here. "
+                    "The saved run results can still be explored.")
+        elif events.empty:
+            st.info(f"The first available input file is empty: {event_file}")
+        else:
+            st.caption(f"First {len(events)} rows from {event_file}; not a representative sample. "
+                       "Time is microseconds since the trace start; requested CPU and RAM are normalized.")
+            st.dataframe(events, hide_index=True, width="stretch",
+                         alt="Example raw task events from the selected input file.")
+
+    elif stage == "Processed tasks":
+        st.write("Spark groups events into task lifecycles, pairs attempts, and records the outcome "
+                 "and wasted runtime. Outcomes and wasted runtime are known after execution.")
+        tasks = sample_parquet(P["tasks"], [
+            "task_id", "job_id", "task_index", "n_submits", "n_attempts", "n_evicts", "n_fails",
+            "fail_kind", "label", "runtime_sec", "wasted_runtime_sec",
+        ])
+        if tasks is None:
+            st.info("The processed task table is not available for this run.")
+        elif tasks.empty:
+            st.info("The first processed Parquet file contains no sample rows or matching columns.")
+        else:
+            st.caption(f"First {len(tasks)} rows from one processed Parquet file; not a representative sample. "
+                       f"Run label definition: {ds.get('label_definition', 'not recorded')}.")
+            st.dataframe(tasks, hide_index=True, width="stretch",
+                         alt="Example processed task lifecycles and outcomes.")
+            if {"task_id", "job_id", "task_index"}.issubset(tasks.columns):
+                eligible = tasks.dropna(subset=["job_id", "task_index"])
+                if not eligible.empty:
+                    example = eligible.sort_values("n_attempts", ascending=False).iloc[0] if "n_attempts" in eligible else eligible.iloc[0]
+                    job_id, task_index = int(example["job_id"]), int(example["task_index"])
+                    trace_key = f"task_trace_{run}"
+                    st.caption(f"Find raw events for example task {example['task_id']}. "
+                               "This searches up to 2 million input rows and may take a few seconds.")
+                    if st.button("Find matching raw events", key=f"find_trace_{run}"):
+                        with st.spinner("Searching the recorded event files..."):
+                            st.session_state[trace_key] = (job_id, task_index,
+                                                           matching_events(cfg.get("events"), job_id, task_index))
+                    trace = st.session_state.get(trace_key)
+                    if trace and trace[:2] == (job_id, task_index):
+                        matched_events, scanned, matched, available = trace[2]
+                        if not available:
+                            st.info("The raw input files recorded for this run are not available here.")
+                        elif matched_events.empty:
+                            st.info(f"No matching events found in {scanned:,} scanned rows.")
+                        else:
+                            st.caption(f"Showing {len(matched_events):,} of {matched:,} matching events "
+                                       f"in {scanned:,} scanned rows, alongside the same processed task below. "
+                                       "The search is limited to the first 2 million input rows.")
+                            st.dataframe(matched_events, hide_index=True, width="stretch",
+                                         alt="Raw events matching the processed task example.")
+                            st.dataframe(example.to_frame().T, hide_index=True, width="stretch",
+                                         alt="Processed task corresponding to the raw events above.")
+
+    elif stage == "Predictions":
+        st.write("The model uses submission-time features and a failure-rate lookup built from the fit period. "
+                 "The later test outcomes below are for evaluation, not model inputs.")
+        if d is None:
+            st.info("The saved test predictions are not available for this run.")
+        elif d.empty:
+            st.info("The saved test predictions contain no rows.")
+        else:
+            columns = [name for name in [
+                "task_id", "priority", "sched_class", "cpu_req", "ram_req", "user_fail_rate", "score", "label"
+            ] if name in d.columns]
+            sample = d.loc[:, columns].head(8).rename(
+                columns={"score": "predicted_risk", "label": "observed_label"}
+            )
+            st.caption("First saved test-prediction rows, not a representative sample. "
+                       + ("Risk uses calibrated probabilities." if "prob_cal" in d.columns
+                          else "Risk uses uncalibrated model probabilities."))
+            st.dataframe(sample, hide_index=True, width="stretch",
+                         alt="Example test predictions with submission-time inputs and observed labels.")
+
+    elif stage == "Cost analysis":
+        st.write("The saved cost step prices test-window CPU waste and evaluates an illustrative intervention. "
+                 "Its assumptions are not measured bills or confirmed savings.")
+        if saved_cost is None:
+            st.info("The saved cost summary is not available for this run.")
+        else:
+            waste = saved_cost.get("test_window_wasted_usd")
+            savings = saved_cost.get("net_savings_usd_at_best")
+            a, b = st.columns(2)
+            a.metric("Saved test-window waste", f"${waste:,.2f}" if waste is not None else "n/a")
+            b.metric("Saved estimated net savings", f"${savings:,.2f}" if savings is not None else "n/a")
+            st.caption(f"CPU source: {saved_cost.get('cpu_source', 'not recorded')}. "
+                       "Uses the saved run assumptions and threshold, not interactive changes. "
+                       "See Cost what-if for an interactive requested-CPU scenario.")
+            st.table(pd.DataFrame([{"Test-window waste ($)": waste, "Net savings ($)": savings}]))
+
+    elif stage == "Historical replay":
+        st.write("Recorded submission events are replayed and scored in batches. "
+                 "Open Live stream to see available batch counts and high-risk examples; "
+                 "the replay is not live Google data.")
+        replay_sample = os.path.join(R, "stream_top.csv")
+        if os.path.exists(replay_sample):
+            st.dataframe(pd.read_csv(replay_sample).head(8), hide_index=True, width="stretch",
+                         alt="Example high-risk tasks from the latest replay batch.")
+        else:
+            st.info("No replay sample has been saved for this run.")
 
 with tab2:
     rows = [("User-rate baseline", "baseline_user_rate"), ("Priority-only baseline", "baseline_priority"),

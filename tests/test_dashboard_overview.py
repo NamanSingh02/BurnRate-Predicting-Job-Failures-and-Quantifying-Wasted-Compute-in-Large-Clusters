@@ -73,6 +73,48 @@ class DashboardOverviewTests(unittest.TestCase):
         self.assertTrue(any(item.label == "Labeled tasks" and item.value == "2" for item in app.metric))
         self.assertEqual(len(app.dataframe), 1)
 
+    def test_pipeline_shows_bounded_samples_and_matching_events(self):
+        self.make_run("pipeline_samples", predictions=True)
+        run = Path("runs") / "pipeline_samples"
+        config = json.loads((run / "config.json").read_text())
+        config["events"] = str(Path("events") / "*.csv")
+        (run / "config.json").write_text(json.dumps(config))
+        Path("events").mkdir()
+        rows = [[1000 + i, 0, 42, 0 if i == 1 else i, 0, 1 if i == 1 else 0,
+                 "user", 1, 2, 0.5, 0.2, 0.1, 0]
+                for i in range(12)]
+        pd.DataFrame(rows).to_csv(Path("events") / "part.csv", index=False, header=False)
+        task_path = Path("data") / "processed" / "pipeline_samples" / "tasks"
+        task_path.mkdir()
+        pd.DataFrame({"task_id": ["42-0"], "job_id": [42], "task_index": [0],
+                      "n_attempts": [2], "label": [1],
+                      "wasted_runtime_sec": [12.5]}).to_parquet(task_path / "part.parquet")
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+        self.assertFalse(app.exception)
+        events = next(frame.value for frame in app.dataframe if "event_name" in frame.value.columns)
+        self.assertEqual(len(events), 8)
+        self.assertEqual(events.iloc[0]["event_name"], "SUBMIT")
+        self.assertTrue(any("Independent examples" in item.value for item in app.markdown))
+        next(button for button in app.button if button.label == "02 · Processed tasks").click().run()
+        tasks = next(frame.value for frame in app.dataframe if "n_attempts" in frame.value.columns)
+        self.assertEqual(tasks.iloc[0]["wasted_runtime_sec"], 12.5)
+        next(button for button in app.button if button.label == "Find matching raw events").click().run()
+        self.assertFalse(app.exception)
+        matched = next(frame.value for frame in app.dataframe
+                       if "event_name" in frame.value.columns and "priority" not in frame.value.columns)
+        self.assertEqual(matched["event_name"].tolist(), ["SUBMIT", "SCHEDULE"])
+        next(button for button in app.button if button.label == "03 · Predictions").click().run()
+        predictions = next(frame.value for frame in app.dataframe if "predicted_risk" in frame.value.columns)
+        self.assertEqual(predictions.iloc[0]["predicted_risk"], 0.8)
+        self.assertIn("observed_label", predictions.columns)
+        self.assertFalse(any("n_attempts" in frame.value.columns for frame in app.dataframe))
+        next(button for button in app.button if button.label == "04 · Cost analysis").click().run()
+        self.assertTrue(any(item.label == "Saved test-window waste" for item in app.metric))
+        next(button for button in app.button if button.label == "05 · Historical replay").click().run()
+        self.assertTrue(any("No replay sample has been saved" in item.value for item in app.info))
+        next(button for button in app.button if button.label == "01 · Raw events").click().run()
+        self.assertTrue(any("event_name" in frame.value.columns for frame in app.dataframe))
+
     def test_cloud_stream_displays_shared_scoring_results(self):
         self.make_run("with_predictions", predictions=True)
         snapshot = {

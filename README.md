@@ -326,12 +326,14 @@ streamlit run src/dashboard.py
 A browser tab opens (if not, go to the `http://localhost:8501` address it prints).
 - **Sidebar → Run:** choose which run to show (newest first). "All runs" shows `runs/index.csv`.
 - **Sidebar → cost assumptions:** move the sliders to see how the dollar results change.
-- **Tabs:** Overview, Model, Cost what-if (pick a threshold, see precision / recall / savings), Live stream.
+- **Tabs:** Overview, Pipeline, Model, Cost what-if (pick a threshold, see precision / recall / savings), Live stream.
 - **Overview:** see the project pipeline, the selected run's data and evaluation, and both its saved
   cost result and the interactive estimate. The interactive estimate uses requested CPU and the
   sidebar assumptions; the saved cost result may use measured CPU and its original assumptions.
 - If test predictions aren't on this machine, the saved overview and model summaries remain available,
   but the interactive cost what-if needs that run's prediction files.
+- **Pipeline:** click a stage in the diagram to inspect independent samples and saved results. The processed-task
+  stage can search up to 2 million raw events for one matching task; samples may be incomplete.
 - To stop the dashboard, click the Terminal window and press **Ctrl + C**.
 
 ### AWS class demo
