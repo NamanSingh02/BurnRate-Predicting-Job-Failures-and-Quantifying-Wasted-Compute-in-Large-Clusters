@@ -316,7 +316,7 @@ with tab4:
         c[0].metric("Batches scored", len(s))
         c[1].metric("Tasks scored", f"{s.tasks.sum():,}")
         c[2].metric("Tasks flagged", f"{s.flagged.sum():,}", f"{s.flagged.sum() / s.tasks.sum():.0%} of tasks")
-        st.caption("Counts cover the current replay cycle.")
+        st.caption("Counts cover the latest scored replay cycle.")
         st.bar_chart(s.set_index("batch")[["flagged"]], color="#f87171")
         if not top.empty:
             st.write("Riskiest tasks in the latest batch")

@@ -88,7 +88,8 @@ def replay_cycle():
                     raise RuntimeError(f"Replay failed: {replay.returncode}")
                 rows = read_complete_csv(log)
                 tasks = sum(int(row["tasks"]) for row in rows)
-                publish("running", batches=rows, top=read_complete_csv(top))
+                if rows:
+                    publish("running", batches=rows, top=read_complete_csv(top))
                 if replay.poll() == 0 and tasks >= 3000:
                     return
                 time.sleep(5)

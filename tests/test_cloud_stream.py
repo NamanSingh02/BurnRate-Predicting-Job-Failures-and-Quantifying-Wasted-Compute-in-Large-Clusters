@@ -36,6 +36,22 @@ class CloudStreamTests(unittest.TestCase):
         self.assertEqual(payload["state"], "running")
         self.assertIn("updated_at", payload)
 
+    def test_keeps_previous_results_until_the_next_cycle_has_batches(self):
+        scorer = mock.Mock()
+        scorer.poll.return_value = None
+        replay = mock.Mock()
+        replay.poll.return_value = 0
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(cloud_stream, "ROOT", Path(temp)), \
+             mock.patch.object(cloud_stream.subprocess, "Popen", side_effect=[scorer, replay]), \
+             mock.patch.object(cloud_stream, "read_complete_csv",
+                               side_effect=[[], [{"tasks": "3000"}], []]), \
+             mock.patch.object(cloud_stream, "publish") as publish, \
+             mock.patch.object(cloud_stream.time, "sleep"), \
+             mock.patch.object(cloud_stream.os, "killpg"):
+            cloud_stream.replay_cycle()
+        publish.assert_called_once_with("running", batches=[{"tasks": "3000"}], top=[])
+
 
 if __name__ == "__main__":
     unittest.main()
