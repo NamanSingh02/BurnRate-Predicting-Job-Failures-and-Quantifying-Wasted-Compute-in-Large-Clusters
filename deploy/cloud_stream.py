@@ -139,6 +139,11 @@ def replay_cycle(progress):
 def main():
     progress = None
     try:
+        def timeout_handler(_signum, _frame):
+            raise TimeoutError("Cloud replay exceeded its ten-minute limit")
+
+        signal.signal(signal.SIGALRM, timeout_handler)
+        signal.alarm(600)
         progress = load_progress()
         publish("starting", **progress)
         with tempfile.TemporaryDirectory(prefix="burnrate-archive-") as temp:
@@ -149,12 +154,14 @@ def main():
             if not path.exists():
                 raise FileNotFoundError(f"Saved run is missing {path}")
         download_events()
-        while True:
-            replay_cycle(progress)
+        replay_cycle(progress)
+        publish("completed", **progress)
     except Exception as error:
         if progress is not None:
             publish("failed", error=f"{type(error).__name__}: {error}", **progress)
         raise
+    finally:
+        signal.alarm(0)
 
 
 if __name__ == "__main__":

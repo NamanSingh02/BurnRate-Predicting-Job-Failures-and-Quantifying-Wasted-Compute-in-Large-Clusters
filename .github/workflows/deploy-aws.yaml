@@ -39,6 +39,7 @@ jobs:
           python -m pip install boto3
           python -m unittest discover -s tests -p test_saved_run_archive.py -v
           python -m unittest discover -s tests -p test_cloud_stream.py -v
+          python -m unittest discover -s tests -p test_cloud_stream_control.py -v
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.BURNRATE_DEPLOY_ROLE_ARN }}
@@ -72,7 +73,6 @@ jobs:
           done
           echo "::error::New image did not become active; check ECS deployment status and logs."
           exit 1
-      - name: Refresh the streaming service
+      - name: Start one replay for the deployed dashboard
         run: |
-          aws ecs update-service --cluster default --service burnrate-stream --force-new-deployment > /dev/null
-          aws ecs wait services-stable --cluster default --services burnrate-stream
+          python src/cloud_stream_control.py --bucket "$S3_BUCKET"

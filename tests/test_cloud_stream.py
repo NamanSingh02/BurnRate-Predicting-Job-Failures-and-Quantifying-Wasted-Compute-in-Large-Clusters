@@ -70,6 +70,25 @@ class CloudStreamTests(unittest.TestCase):
         self.assertEqual(progress["batches"][0]["batch"], 10)
         self.assertEqual(progress["top"], snapshot["top"])
 
+    def test_worker_stops_after_one_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "runs" / "test-run").mkdir(parents=True)
+            (root / "runs" / "test-run" / "metrics.json").write_text("{}")
+            (root / "data" / "processed" / "test-run" / "model_gbt").mkdir(parents=True)
+            progress = {"batches": [], "top": [], "totals": {"batches": 0, "tasks": 0, "flagged": 0}}
+            with mock.patch.object(cloud_stream, "ROOT", root), \
+                 mock.patch.dict(os.environ, {"BURNRATE_S3_KEY": "runs/archive.zip"}), \
+                 mock.patch.object(cloud_stream, "load_progress", return_value=progress), \
+                 mock.patch.object(cloud_stream, "publish") as publish, \
+                 mock.patch.object(cloud_stream.boto3, "client"), \
+                 mock.patch.object(cloud_stream, "extract_archive"), \
+                 mock.patch.object(cloud_stream, "download_events"), \
+                 mock.patch.object(cloud_stream, "replay_cycle") as replay:
+                cloud_stream.main()
+            replay.assert_called_once_with(progress)
+            self.assertEqual([call.args[0] for call in publish.call_args_list], ["starting", "completed"])
+
 
 if __name__ == "__main__":
     unittest.main()
