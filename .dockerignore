@@ -1,6 +1,9 @@
 *
 !requirements.txt
+!source-snapshot.tar
 !src/
 !src/**
 !deploy/
 !deploy/start_dashboard.py
+!deploy/cloud_training.py
+!deploy/run_archives.py

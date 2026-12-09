@@ -13,6 +13,10 @@ Parameters:
     Type: String
   TaskRoleArn:
     Type: String
+  TrainingRoleArn:
+    Type: String
+  RunBucket:
+    Type: String
 Resources:
   GitHubProvider:
     Type: AWS::IAM::OIDCProvider
@@ -60,10 +64,34 @@ Resources:
                 Action: ecs:RegisterTaskDefinition
                 Resource: '*'
               - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/burnrate-training:*'
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/default'
+              - Effect: Allow
+                Action:
+                  - ecs:DescribeTasks
+                  - ecs:StopTask
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/default/*'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}'
+                Condition:
+                  StringLike:
+                    s3:prefix: runs/imports/*
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/runs/*'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/runs/burnrate.zip'
+              - Effect: Allow
                 Action: iam:PassRole
                 Resource:
                   - !Ref ExecutionRoleArn
                   - !Ref TaskRoleArn
+                  - !Ref TrainingRoleArn
                 Condition:
                   StringEquals:
                     iam:PassedToService: ecs-tasks.amazonaws.com

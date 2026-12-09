@@ -1,0 +1,32 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Permissions and logs for manually triggered BurnRate training tasks.
+Parameters:
+  RunBucket:
+    Type: String
+Resources:
+  TrainingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SaveTrainingRuns
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/runs/history/*'
+  TrainingLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /burnrate/training
+      RetentionInDays: 14
+Outputs:
+  TrainingRoleArn:
+    Value: !GetAtt TrainingRole.Arn

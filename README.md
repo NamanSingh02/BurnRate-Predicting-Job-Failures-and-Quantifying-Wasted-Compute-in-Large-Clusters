@@ -333,12 +333,13 @@ A browser tab opens (if not, go to the `http://localhost:8501` address it prints
 
 ### AWS class demo
 
-The AWS deployment uses the saved ZIP in a private S3 bucket; the dashboard does not retrain.
+The AWS deployment uses a saved ZIP in a private S3 bucket; the dashboard itself does not retrain.
 `deploy/aws-resources.yaml` creates the bucket, ECR repository and ECS roles;
 `deploy/aws-service.yaml` creates a public HTTPS ECS Express Mode service;
-`deploy/aws-github.yaml` creates a GitHub OIDC deployment role.
+`deploy/aws-github.yaml` creates a GitHub OIDC deployment role;
+`deploy/aws-training.yaml` creates the training task role and log group.
 Running the service and its load balancer incurs charges until they are deleted.
-The deployment uses only the saved issue-8 run, and the optional live-scoring demo is not configured.
+The optional live-scoring demo is not configured.
 The dashboard's cost what-if uses requested CPU, not the measured-usage cost from the saved cost step.
 
 To enable deployment on pushes to `main`, a repository administrator must merge
@@ -351,6 +352,8 @@ To enable deployment on pushes to `main`, a repository administrator must merge
 | `BURNRATE_ECR_URI` | `RepositoryUri` from the `burnrate-demo-storage` stack |
 | `BURNRATE_SERVICE_ARN` | `ServiceArn` from the `burnrate-demo-service` stack |
 | `BURNRATE_S3_BUCKET` | `Bucket` from the `burnrate-demo-storage` stack |
+| `BURNRATE_EXECUTION_ROLE_ARN` | `ExecutionRoleArn` from the `burnrate-demo-storage` stack |
+| `BURNRATE_TRAINING_ROLE_ARN` | `TrainingRoleArn` from the `burnrate-demo-training` stack |
 
 These are resource identifiers, not AWS keys. The role trusts only this repository's `main` branch;
 anyone who can push there can trigger deployments. The ignored local `.env` contains these
@@ -361,12 +364,32 @@ subsequent CloudFormation updates must use the current image URI to avoid rollin
 Uploading a replacement ZIP to `runs/burnrate.zip` does not itself restart the service; run the
 workflow or deploy a new revision to load it.
 
+#### Train in AWS on demand
+
+In GitHub, open **Actions > Train model in AWS > Run workflow**, select `main`, and start it.
+This launches a temporary 4-vCPU, 16-GB Fargate task, downloads and verifies the first 10
+Google event and usage parts, and runs the full pipeline with measured CPU usage. It does not
+run on code pushes. Fargate, data transfer, image storage, logs and S3 incur charges.
+Watch the Actions run and the `/burnrate/training` CloudWatch log group for progress or failures.
+
+Each successful run is saved separately under `runs/history/` in S3, then merged with the
+existing dashboard archive and shown in the run selector after the dashboard refreshes.
+If training or publishing fails, the existing dashboard results remain available; the Actions
+run reports the failure. A run that reached S3 remains in history even if dashboard refresh fails.
+The archive update checks that its previous version did not change during the merge.
+
+To add a teammate's results, upload a ZIP with matching `runs/<run>/` and
+`data/processed/<run>/test_preds/` to `runs/imports/` in the same private bucket, then run
+the workflow. Each imported run must have its own config, metrics and predictions; a conflicting
+run ID is rejected rather than overwritten, and incomplete imported runs cause publishing to fail.
+
 After the demo, delete the service stack to stop the service and load-balancer charges:
 ```powershell
 aws cloudformation delete-stack --stack-name burnrate-demo-service --region us-east-1
 aws cloudformation wait stack-delete-complete --stack-name burnrate-demo-service --region us-east-1
 ```
-Also disable the GitHub workflow. The S3 bucket, ECR images, and GitHub role remain and may incur
+Also disable both GitHub workflows. Delete the `burnrate-demo-training` stack when no training
+tasks are running. The S3 bucket, ECR images, and GitHub role remain and may incur
 storage charges; remove them separately when no longer needed. Check whether other projects use
 the GitHub OIDC provider before removing its stack.
 
