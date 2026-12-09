@@ -38,6 +38,7 @@ jobs:
         run: |
           python -m pip install boto3
           python -m unittest discover -s tests -p test_saved_run_archive.py -v
+          python -m unittest discover -s tests -p test_cloud_stream.py -v
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.BURNRATE_DEPLOY_ROLE_ARN }}
@@ -47,6 +48,8 @@ jobs:
         run: |
           docker build --tag "$REPOSITORY_URI:$GITHUB_SHA" .
           docker push "$REPOSITORY_URI:$GITHUB_SHA"
+          docker build -f deploy/Dockerfile.stream --tag "$REPOSITORY_URI:stream-latest" .
+          docker push "$REPOSITORY_URI:stream-latest"
       - name: Deploy and wait for the new image
         run: |
           container=$(jq -n --arg image "$REPOSITORY_URI:$GITHUB_SHA" \
@@ -69,3 +72,7 @@ jobs:
           done
           echo "::error::New image did not become active; check ECS deployment status and logs."
           exit 1
+      - name: Refresh the streaming service
+        run: |
+          aws ecs update-service --cluster default --service burnrate-stream --force-new-deployment > /dev/null
+          aws ecs wait services-stable --cluster default --services burnrate-stream

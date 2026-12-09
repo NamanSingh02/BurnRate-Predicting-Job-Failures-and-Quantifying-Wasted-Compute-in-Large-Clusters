@@ -52,6 +52,9 @@ Resources:
               - Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub '${RunBucket.Arn}/${RunObjectKey}'
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${RunBucket.Arn}/live/status.json'
   InfrastructureRole:
     Type: AWS::IAM::Role
     Properties:

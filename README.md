@@ -327,8 +327,11 @@ A browser tab opens (if not, go to the `http://localhost:8501` address it prints
 - **Sidebar → Run:** choose which run to show (newest first). "All runs" shows `runs/index.csv`.
 - **Sidebar → cost assumptions:** move the sliders to see how the dollar results change.
 - **Tabs:** Overview, Model, Cost what-if (pick a threshold, see precision / recall / savings), Live stream.
-- If it says the large files aren't on this machine, that run was made on someone else's laptop.
-  Run the pipeline yourself (section 7), then pick your own run.
+- **Overview:** see the project pipeline, the selected run's data and evaluation, and both its saved
+  cost result and the interactive estimate. The interactive estimate uses requested CPU and the
+  sidebar assumptions; the saved cost result may use measured CPU and its original assumptions.
+- If test predictions aren't on this machine, the saved overview and model summaries remain available,
+  but the interactive cost what-if needs that run's prediction files.
 - To stop the dashboard, click the Terminal window and press **Ctrl + C**.
 
 ### AWS class demo
@@ -337,9 +340,9 @@ The AWS deployment uses a saved ZIP in a private S3 bucket; the dashboard itself
 `deploy/aws-resources.yaml` creates the bucket, ECR repository and ECS roles;
 `deploy/aws-service.yaml` creates a public HTTPS ECS Express Mode service;
 `deploy/aws-github.yaml` creates a GitHub OIDC deployment role;
-`deploy/aws-training.yaml` creates the training task role and log group.
+`deploy/aws-training.yaml` creates the training task role and log group;
+`deploy/aws-stream.yaml` creates the separate streaming service, role and log group.
 Running the service and its load balancer incurs charges until they are deleted.
-The optional live-scoring demo is not configured.
 The dashboard's cost what-if uses requested CPU, not the measured-usage cost from the saved cost step.
 
 To enable deployment on pushes to `main`, a repository administrator must merge
@@ -359,7 +362,10 @@ These are resource identifiers, not AWS keys. The role trusts only this reposito
 anyone who can push there can trigger deployments. The ignored local `.env` contains these
 non-secret values for this deployment; it is not read by GitHub Actions. Never put access keys in it.
 On each push, the workflow builds a new image and updates the service. Check the Actions run for
-success. The AWS templates create the initial service; the workflow updates its image directly, so
+success. It also builds the streaming image and refreshes the existing `burnrate-stream` service;
+create that service with `deploy/aws-stream.yaml` before running the workflow. The stream stack
+requires the image URI, bucket, run ID, execution role, subnets and security groups. The AWS
+templates create the initial service; the workflow updates its image directly, so
 subsequent CloudFormation updates must use the current image URI to avoid rolling it back.
 Uploading a replacement ZIP to `runs/burnrate.zip` does not itself restart the service; run the
 workflow or deploy a new revision to load it.
@@ -388,13 +394,28 @@ After the demo, delete the service stack to stop the service and load-balancer c
 aws cloudformation delete-stack --stack-name burnrate-demo-service --region us-east-1
 aws cloudformation wait stack-delete-complete --stack-name burnrate-demo-service --region us-east-1
 ```
-Also disable both GitHub workflows. Delete the `burnrate-demo-training` stack when no training
+Also disable both GitHub workflows and delete the `burnrate-demo-stream` stack to stop its charges.
+Delete the `burnrate-demo-training` stack when no training
 tasks are running. The S3 bucket, ECR images, and GitHub role remain and may incur
 storage charges; remove them separately when no longer needed. Check whether other projects use
 the GitHub OIDC provider before removing its stack.
 
 ### Live streaming demo
 This **replays real events from the trace** as if they were arriving live. It isn't live Google data.
+On AWS, `deploy/aws-stream.yaml` runs one continuously repeating Spark replay for its configured
+run; the dashboard reads its latest snapshot from private S3. Select that run in the sidebar.
+Each cycle replays 3,000 test-window submissions; the displayed counts reset each cycle. The ECS
+service and S3 requests incur charges continuously, even when nobody is viewing the dashboard.
+The stream starts automatically; viewers do not need to click a button.
+
+To stop the AWS replay without stopping the dashboard:
+```powershell
+aws ecs update-service --cluster default --service burnrate-stream --desired-count 0 --region us-east-1
+```
+The dashboard then reports stale status. A later CloudFormation update can restore the service's
+desired count to one; to remove it permanently, delete the `burnrate-demo-stream` stack.
+
+For the local demo:
 Open **two** Terminal windows, both in the project folder with `source .venv/bin/activate` done.
 
 Terminal 1, the scorer (keeps running):
