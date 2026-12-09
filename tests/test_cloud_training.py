@@ -3,10 +3,11 @@ import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from deploy.cloud_training import download_inputs, record_snapshot
+from deploy.cloud_training import download_inputs, main, record_snapshot
 
 
 class CloudTrainingTests(unittest.TestCase):
@@ -62,6 +63,38 @@ class CloudTrainingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "full lowercase Git SHA"):
                 record_snapshot(root, "example", "cloud_123", "bad")
             self.assertIsNone(json.loads(config.read_text())["git_commit"])
+
+    def test_run_archive_contains_original_raw_event_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run = "2026-01-01_cloud_123"
+            run_dir = root / "runs" / run
+            predictions = root / "data" / "processed" / run / "test_preds"
+            raw = root / "data" / "raw" / "real" / "task_events"
+            run_dir.mkdir(parents=True)
+            predictions.mkdir(parents=True)
+            raw.mkdir(parents=True)
+            (run_dir / "config.json").write_text("{}")
+            (run_dir / "metrics.json").write_text("{}")
+            (predictions / "part.parquet").write_bytes(b"predictions")
+            (raw / "part-00000-of-00500.csv.gz").write_bytes(b"original-event-file")
+            s3 = unittest.mock.Mock()
+            archived = {}
+            s3.put_object.side_effect = lambda **kwargs: archived.update(
+                key=kwargs["Key"], data=kwargs["Body"].read()
+            )
+            with patch("deploy.cloud_training.Path.cwd", return_value=root), \
+                 patch.dict("os.environ", {"BURNRATE_S3_BUCKET": "bucket", "BURNRATE_JOB_ID": "123",
+                                          "BURNRATE_SOURCE_COMMIT": "a" * 40}), \
+                 patch("deploy.cloud_training.download_inputs"), \
+                 patch("deploy.cloud_training.subprocess.run"), \
+                 patch("deploy.cloud_training.record_snapshot"), \
+                 patch("deploy.cloud_training.boto3.client", return_value=s3):
+                main()
+            with zipfile.ZipFile(io.BytesIO(archived["data"])) as archive:
+                path = f"data/processed/{run}/raw_task_events/part-00000-of-00500.csv.gz"
+                self.assertEqual(archive.read(path), b"original-event-file")
+            self.assertEqual(archived["key"], "runs/history/cloud-123.zip")
 
 
 if __name__ == "__main__":

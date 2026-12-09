@@ -37,6 +37,15 @@ class CloudStreamTests(unittest.TestCase):
         self.assertEqual(payload["state"], "running")
         self.assertIn("updated_at", payload)
 
+    def test_persists_nonempty_replay_sample_by_run(self):
+        client = mock.Mock()
+        with mock.patch.object(cloud_stream.boto3, "client", return_value=client):
+            cloud_stream.publish("completed", top=[{"job_id": "42", "risk": "0.9"}])
+        calls = client.put_object.call_args_list
+        self.assertEqual([call.kwargs["Key"] for call in calls],
+                         ["live/runs/test-run.json", "live/status.json"])
+        self.assertEqual(json.loads(calls[0].kwargs["Body"])["top"][0]["job_id"], "42")
+
     def test_keeps_previous_results_until_the_next_cycle_has_batches(self):
         scorer = mock.Mock()
         scorer.poll.return_value = None

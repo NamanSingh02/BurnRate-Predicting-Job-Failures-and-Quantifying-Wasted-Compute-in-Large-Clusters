@@ -28,8 +28,15 @@ BASE = "https://storage.googleapis.com/clusterdata-2011-2"
 
 def publish(state, **details):
     payload = {"run": RUN, "state": state, "updated_at": datetime.now(timezone.utc).isoformat(), **details}
-    boto3.client("s3").put_object(
-        Bucket=BUCKET, Key=STATUS_KEY, Body=json.dumps(payload).encode(),
+    s3 = boto3.client("s3")
+    body = json.dumps(payload).encode()
+    if payload.get("top"):
+        s3.put_object(
+            Bucket=BUCKET, Key=f"live/runs/{RUN}.json", Body=body,
+            ContentType="application/json",
+        )
+    s3.put_object(
+        Bucket=BUCKET, Key=STATUS_KEY, Body=body,
         ContentType="application/json",
     )
 

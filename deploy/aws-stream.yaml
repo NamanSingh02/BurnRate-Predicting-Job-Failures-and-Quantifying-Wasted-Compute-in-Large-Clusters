@@ -42,6 +42,9 @@ Resources:
                   - s3:PutObject
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/live/status.json'
               - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/live/runs/*'
+              - Effect: Allow
                 Action: s3:ListBucket
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}'
   StreamLogs:

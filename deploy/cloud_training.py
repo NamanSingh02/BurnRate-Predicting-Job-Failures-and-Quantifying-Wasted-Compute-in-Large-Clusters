@@ -96,6 +96,8 @@ def main():
             destination = temp / directory
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(root / directory, destination)
+        shutil.copytree(root / "data" / "raw" / "real" / "task_events",
+                        temp / "data" / "processed" / run / "raw_task_events")
         archive = temp / "run.zip"
         create_archive(temp, archive)
         key = f"runs/history/cloud-{job}.zip"

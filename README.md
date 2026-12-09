@@ -387,6 +387,9 @@ Watch the Actions run and the `/burnrate/training` CloudWatch log group for prog
 
 Each successful run is saved separately under `runs/history/` in S3, then merged with the
 existing dashboard archive and shown in the run selector after the dashboard refreshes.
+New cloud runs retain their verified raw event parts under
+`data/processed/<run>/raw_task_events/` in the archive for the Pipeline tab; raw usage
+parts are not retained. Older runs need a separately verified backfill to show raw events.
 If training or publishing fails, the existing dashboard results remain available; the Actions
 run reports the failure. A run that reached S3 remains in history even if dashboard refresh fails.
 The archive update checks that its previous version did not change during the merge.
@@ -415,7 +418,8 @@ to see its results. Use **Update replay** to start another task; the public dash
 with its link to do this. Only one replay can run at a time, and each task has a ten-minute time limit.
 Compute and data-transfer charges apply while a task runs; the dashboard, S3 storage and requests
 incur their own charges. Totals include repeated events and remain available in S3 across navigation
-and task restarts; the chart shows the latest 50 batches.
+and task restarts; the chart shows the latest 50 batches. The latest nonempty replay sample is
+also saved per run under `live/runs/<run>.json` for the Pipeline tab.
 
 For the local demo:
 Open **two** Terminal windows, both in the project folder with `source .venv/bin/activate` done.

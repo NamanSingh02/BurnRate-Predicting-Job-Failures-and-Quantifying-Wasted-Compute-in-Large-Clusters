@@ -73,6 +73,24 @@ def read_json(path):
         return json.load(file)
 
 
+def load_cloud_replay(bucket, run=None):
+    """Read a saved run snapshot, falling back to the shared replay status."""
+    import boto3
+    from botocore.exceptions import ClientError
+
+    keys = [f"live/runs/{run}.json", "live/status.json"] if run else ["live/status.json"]
+    s3 = boto3.client("s3")
+    for key in keys:
+        try:
+            obj = s3.get_object(Bucket=bucket, Key=key)
+        except ClientError as error:
+            if error.response["Error"]["Code"] in ("NoSuchKey", "404"):
+                continue
+            raise
+        return json.load(obj["Body"])
+    return None
+
+
 def rate(numerator, denominator):
     """Format a share without rounding partial shares to zero or one."""
     if not denominator:
@@ -154,6 +172,7 @@ P = run_paths(run)
 R, F = P["dir"], P["figures"]
 m, ds, cfg, preds = load(run)
 saved_cost = read_json(P["cost_summary"]) if os.path.exists(P["cost_summary"]) else None
+cloud_bucket = os.environ.get("BURNRATE_S3_BUCKET")
 
 st.markdown('<div class="br-kicker">Big data systems · Project dashboard</div>', unsafe_allow_html=True)
 st.title("Turn cluster failures into insight")
@@ -330,13 +349,16 @@ with pipeline:
         "Historical replay": ("Recorded submission events and model", "Scored batches", None),
     }
     source, output, count = stage_details[stage]
-    st.caption(f"Input: {source} · Output: {output} · Run summary rows: "
-               + (f"{count:,}" if count is not None else "not recorded"))
+    st.caption(f"Input: {source} · Output: {output}"
+               + (f" · Run summary rows: {count:,}" if count is not None else ""))
+    archived_events = os.path.join(P["proc"], "raw_task_events")
+    event_pattern = (os.path.join(archived_events, "*.csv.gz")
+                     if os.path.isdir(archived_events) else cfg.get("events"))
 
     if stage == "Raw events":
         st.write("Each input row is an event such as SUBMIT, SCHEDULE, EVICT, FAIL or FINISH. "
                  "A task can have multiple events.")
-        event_file, events = sample_raw_events(cfg.get("events"))
+        event_file, events = sample_raw_events(event_pattern)
         if events is None:
             st.info("The raw input files recorded for this run are not available here. "
                     "The saved run results can still be explored.")
@@ -375,7 +397,7 @@ with pipeline:
                     if st.button("Find matching raw events", key=f"find_trace_{run}"):
                         with st.spinner("Searching the recorded event files..."):
                             st.session_state[trace_key] = (job_id, task_index,
-                                                           matching_events(cfg.get("events"), job_id, task_index))
+                                                           matching_events(event_pattern, job_id, task_index))
                     trace = st.session_state.get(trace_key)
                     if trace and trace[:2] == (job_id, task_index):
                         matched_events, scanned, matched, available = trace[2]
@@ -432,12 +454,33 @@ with pipeline:
         st.write("Recorded submission events are replayed and scored in batches. "
                  "Open Live stream to see available batch counts and high-risk examples; "
                  "the replay is not live Google data.")
-        replay_sample = os.path.join(R, "stream_top.csv")
-        if os.path.exists(replay_sample):
-            st.dataframe(pd.read_csv(replay_sample).head(8), hide_index=True, width="stretch",
-                         alt="Example high-risk tasks from the latest replay batch.")
+        if cloud_bucket:
+            from botocore.exceptions import BotoCoreError, ClientError
+            try:
+                snapshot = load_cloud_replay(cloud_bucket, run)
+            except (BotoCoreError, ClientError) as error:
+                st.error(f"Cannot read cloud replay status: {error}")
+                snapshot = None
+            else:
+                if snapshot and snapshot["run"] != run:
+                    st.info(f"The cloud replay uses run {snapshot['run']}. Select it in the sidebar.")
+                elif snapshot and snapshot.get("top"):
+                    totals = snapshot.get("totals", {})
+                    if "tasks" in totals:
+                        st.caption(f"Replay tasks scored: {totals['tasks']:,} "
+                                   "(includes repeated submissions across replays).")
+                    st.caption("High-risk examples from the latest published replay batch.")
+                    st.dataframe(pd.DataFrame(snapshot["top"]).head(8), hide_index=True, width="stretch",
+                                 alt="Example high-risk tasks from the latest replay batch.")
+                else:
+                    st.info("No replay sample has been published for this run. Use Live stream to start a replay.")
         else:
-            st.info("No replay sample has been saved for this run.")
+            replay_sample = os.path.join(R, "stream_top.csv")
+            if os.path.exists(replay_sample):
+                st.dataframe(pd.read_csv(replay_sample).head(8), hide_index=True, width="stretch",
+                             alt="Example high-risk tasks from the latest replay batch.")
+            else:
+                st.info("No replay sample has been saved for this run.")
 
 with tab2:
     rows = [("User-rate baseline", "baseline_user_rate"), ("Priority-only baseline", "baseline_priority"),
@@ -542,7 +585,6 @@ with tab3:
 with tab4:
     st.subheader("Live scoring replay")
     st.caption("Historical Google ClusterData events are replayed; this is not live Google data.")
-    cloud_bucket = os.environ.get("BURNRATE_S3_BUCKET")
     if not cloud_bucket:
         st.write("Start the stream in two terminals, then watch batches arrive here:")
         st.code(f"python stream/stream_score.py --run {run}   # terminal 1\n"
@@ -552,19 +594,13 @@ with tab4:
     @st.fragment(run_every=5)
     def live():
         if cloud_bucket:
-            import boto3
             from botocore.exceptions import BotoCoreError, ClientError
             from cloud_stream_control import start_replay
             try:
-                obj = boto3.client("s3").get_object(Bucket=cloud_bucket, Key="live/status.json")
-            except ClientError as error:
-                if error.response["Error"]["Code"] in ("NoSuchKey", "404"):
-                    snapshot = None
-                else:
-                    st.error(f"Cannot read cloud replay status: {error}")
-                    return
-            else:
-                snapshot = json.load(obj["Body"])
+                snapshot = load_cloud_replay(cloud_bucket)
+            except (BotoCoreError, ClientError) as error:
+                st.error(f"Cannot read cloud replay status: {error}")
+                return
             if snapshot and snapshot["run"] != run:
                 st.info(f"The cloud replay uses run {snapshot['run']}. Select it in the sidebar.")
                 return

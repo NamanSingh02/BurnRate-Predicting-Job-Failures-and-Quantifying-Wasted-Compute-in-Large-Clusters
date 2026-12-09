@@ -29,9 +29,15 @@ def start_replay(bucket):
         control = json.load(current["Body"])
         if control.get("task_arn"):
             result = ecs.describe_tasks(cluster=CLUSTER, tasks=[control["task_arn"]])
-            if result["failures"] or len(result["tasks"]) != 1:
+            missing = (not result["tasks"] and len(result["failures"]) == 1
+                       and result["failures"][0].get("arn") == control["task_arn"]
+                       and result["failures"][0].get("reason") == "MISSING")
+            if missing:
+                if (now - datetime.fromisoformat(control["requested_at"])).total_seconds() < 900:
+                    return False
+            elif result["failures"] or len(result["tasks"]) != 1:
                 raise RuntimeError(f"Unable to check previous replay task: {result['failures']}")
-            if result["tasks"][0]["lastStatus"] != "STOPPED":
+            elif result["tasks"][0]["lastStatus"] != "STOPPED":
                 return False
         elif (now - datetime.fromisoformat(control["requested_at"])).total_seconds() < 900:
             return False

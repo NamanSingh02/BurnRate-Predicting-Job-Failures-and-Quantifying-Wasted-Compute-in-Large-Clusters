@@ -74,6 +74,60 @@ class CloudStreamControlTests(unittest.TestCase):
         self.assertEqual(s3.put_object.call_args_list[0].kwargs["IfMatch"], '"old"')
         self.assertEqual(json.loads(s3.put_object.call_args_list[1].kwargs["Body"])["task_arn"], "new-task")
 
+    def test_expired_missing_task_checks_for_other_running_replays(self):
+        s3, ecs = mock.Mock(), mock.Mock()
+        s3.get_object.return_value = {
+            "ETag": '"old"', "Body": io.BytesIO(json.dumps({
+                "task_arn": "old-task", "requested_at": "2026-01-01T00:00:00+00:00",
+            }).encode()),
+        }
+        s3.put_object.side_effect = [{"ETag": '"lease"'}, {}]
+        ecs.describe_tasks.return_value = {
+            "failures": [{"arn": "old-task", "reason": "MISSING"}], "tasks": [],
+        }
+        ecs.list_tasks.return_value = {"taskArns": ["running-task"]}
+        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
+            self.assertFalse(control.start_replay("bucket"))
+        ecs.run_task.assert_not_called()
+        self.assertEqual(json.loads(s3.put_object.call_args_list[1].kwargs["Body"])["task_arn"], "running-task")
+
+    def test_recent_missing_task_is_not_restarted(self):
+        from datetime import datetime, timezone
+        s3, ecs = mock.Mock(), mock.Mock()
+        s3.get_object.return_value = {
+            "ETag": '"old"', "Body": io.BytesIO(json.dumps({
+                "task_arn": "old-task", "requested_at": datetime.now(timezone.utc).isoformat(),
+            }).encode()),
+        }
+        ecs.describe_tasks.return_value = {
+            "failures": [{"arn": "old-task", "reason": "MISSING"}], "tasks": [],
+        }
+        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
+            self.assertFalse(control.start_replay("bucket"))
+        s3.put_object.assert_not_called()
+        ecs.run_task.assert_not_called()
+
+    def test_expired_missing_task_can_start_a_new_replay(self):
+        s3, ecs = mock.Mock(), mock.Mock()
+        s3.get_object.return_value = {
+            "ETag": '"old"', "Body": io.BytesIO(json.dumps({
+                "task_arn": "old-task", "requested_at": "2026-01-01T00:00:00+00:00",
+            }).encode()),
+        }
+        s3.put_object.side_effect = [{"ETag": '"lease"'}, {}]
+        ecs.describe_tasks.return_value = {
+            "failures": [{"arn": "old-task", "reason": "MISSING"}], "tasks": [],
+        }
+        ecs.list_tasks.return_value = {"taskArns": []}
+        ecs.describe_services.return_value = {
+            "failures": [], "services": [{"taskDefinition": "task-definition",
+                                          "networkConfiguration": {"awsvpcConfiguration": {}}}],
+        }
+        ecs.run_task.return_value = {"failures": [], "tasks": [{"taskArn": "new-task"}]}
+        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
+            self.assertTrue(control.start_replay("bucket"))
+        ecs.run_task.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

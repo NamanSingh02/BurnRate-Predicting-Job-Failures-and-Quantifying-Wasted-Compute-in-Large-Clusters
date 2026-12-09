@@ -26,6 +26,9 @@ class RunArchiveTests(unittest.TestCase):
             dest, source = root / "dest", root / "source"
             make_run(dest, "old", "old")
             make_run(source, "new", "new")
+            raw = source / "data" / "processed" / "new" / "raw_task_events"
+            raw.mkdir()
+            (raw / "part.csv.gz").write_bytes(b"raw-events")
             add_runs(dest, source)
             archive = root / "merged.zip"
             create_archive(dest, archive)
@@ -33,6 +36,8 @@ class RunArchiveTests(unittest.TestCase):
             extract_archive(archive, output)
             self.assertEqual((output / "runs" / "old" / "metrics.json").read_text(), "old")
             self.assertEqual((output / "runs" / "new" / "metrics.json").read_text(), "new")
+            self.assertEqual((output / "data" / "processed" / "new" / "raw_task_events" /
+                              "part.csv.gz").read_bytes(), b"raw-events")
 
     def test_rejects_incomplete_import(self):
         with tempfile.TemporaryDirectory() as temp:
