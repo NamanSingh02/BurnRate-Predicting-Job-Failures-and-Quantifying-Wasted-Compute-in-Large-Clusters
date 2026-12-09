@@ -157,67 +157,6 @@ class CloudStreamControlTests(unittest.TestCase):
                 control.stop_replay("bucket")
         ecs.stop_task.assert_not_called()
 
-    def test_clear_resets_shared_status_but_preserves_control_and_samples(self):
-        s3, ecs = mock.Mock(), mock.Mock()
-        old = json.dumps({"task_arn": "old-task", "requested_at": "2026-01-01T00:00:00+00:00"}).encode()
-        s3.get_object.side_effect = [
-            {"ETag": '"old"', "Body": io.BytesIO(old)},
-            {"ETag": '"status"', "Body": io.BytesIO(b'{"run":"demo","totals":{"tasks":500}}')},
-        ]
-        s3.put_object.side_effect = [{"ETag": '"lease"'}, {}, {}]
-        ecs.describe_tasks.return_value = {"failures": [], "tasks": [{"lastStatus": "STOPPED"}]}
-        ecs.list_tasks.return_value = {"taskArns": []}
-        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
-            self.assertTrue(control.clear_replay("bucket", "demo"))
-        lease, status, release = s3.put_object.call_args_list
-        self.assertEqual(lease.kwargs["IfMatch"], '"old"')
-        self.assertEqual(status.kwargs["Key"], "live/status.json")
-        self.assertEqual(status.kwargs["IfMatch"], '"status"')
-        result = json.loads(status.kwargs["Body"])
-        self.assertEqual(result["totals"], {"batches": 0, "tasks": 0, "flagged": 0})
-        self.assertEqual((result["run"], result["state"], result["batches"], result["top"]),
-                         ("demo", "stopped", [], []))
-        self.assertEqual(release.kwargs["IfMatch"], '"lease"')
-        self.assertEqual(release.kwargs["Body"], old)
-        ecs.run_task.assert_not_called()
-
-    def test_clear_requires_stopped_task(self):
-        s3, ecs = mock.Mock(), mock.Mock()
-        s3.get_object.return_value = {
-            "ETag": '"old"', "Body": io.BytesIO(b'{"task_arn":"task-1","requested_at":"2026-01-01T00:00:00+00:00"}'),
-        }
-        ecs.describe_tasks.return_value = {"failures": [], "tasks": [{"lastStatus": "STOPPING"}]}
-        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
-            self.assertFalse(control.clear_replay("bucket", "demo"))
-        s3.put_object.assert_not_called()
-        ecs.stop_task.assert_not_called()
-
-    def test_clear_rejects_concurrent_start_and_releases_lock(self):
-        s3, ecs = mock.Mock(), mock.Mock()
-        s3.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
-        s3.put_object.side_effect = [{"ETag": '"lease"'}, {}]
-        ecs.list_tasks.return_value = {"taskArns": ["running-task"]}
-        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
-            self.assertFalse(control.clear_replay("bucket", "demo"))
-        self.assertEqual([x.kwargs["Key"] for x in s3.put_object.call_args_list],
-                         ["live/control.json", "live/control.json"])
-        self.assertEqual(json.loads(s3.put_object.call_args_list[-1].kwargs["Body"])["requested_at"],
-                         "1970-01-01T00:00:00+00:00")
-
-    def test_clear_does_not_overwrite_a_different_run(self):
-        s3, ecs = mock.Mock(), mock.Mock()
-        s3.get_object.side_effect = [
-            ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"),
-            {"ETag": '"status"', "Body": io.BytesIO(b'{"run":"another"}')},
-        ]
-        s3.put_object.side_effect = [{"ETag": '"lease"'}, {}]
-        ecs.list_tasks.return_value = {"taskArns": []}
-        with mock.patch.object(control.boto3, "client", side_effect=[s3, ecs]):
-            with self.assertRaisesRegex(RuntimeError, "replay run changed"):
-                control.clear_replay("bucket", "demo")
-        self.assertEqual([x.kwargs["Key"] for x in s3.put_object.call_args_list],
-                         ["live/control.json", "live/control.json"])
-
 
 if __name__ == "__main__":
     unittest.main()

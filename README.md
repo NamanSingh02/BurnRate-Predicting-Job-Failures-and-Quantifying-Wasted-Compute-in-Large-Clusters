@@ -416,14 +416,12 @@ On AWS, select the configured run in the sidebar and open **Live stream**. **Upd
 starts a shared Spark task that repeatedly replays 3,000 test-window submissions in batches.
 The cloud replay flags tasks at a 0.17 risk threshold; this does not change the saved cost analysis.
 It continues until **Stop replay** is clicked, including when the page is closed. The public
-dashboard permits anyone with its link to start, stop, or clear it, and only one replay can run at a time.
+dashboard permits anyone with its link to start or stop it, and only one replay can run at a time.
 Compute and data-transfer charges apply for the entire time the task runs; the dashboard, S3 storage and requests
 incur their own charges. Totals include repeated events and may include batches scored at older
 thresholds; they remain available in S3 across navigation
 and task restarts; the chart shows the latest 50 batches. The latest nonempty replay sample is
 also saved per run under `live/runs/<run>.json` for the Pipeline tab.
-After the replay has stopped, **Clear live stream** resets the shared chart and counters to zero
-without deleting the per-run sample. **Update replay** can start it again.
 
 For the local demo:
 Open **two** Terminal windows, both in the project folder with `source .venv/bin/activate` done.

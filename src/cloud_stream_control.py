@@ -10,7 +10,6 @@ from botocore.exceptions import ClientError
 
 
 CONTROL_KEY = "live/control.json"
-STATUS_KEY = "live/status.json"
 CLUSTER = "default"
 SERVICE = "burnrate-stream"
 
@@ -24,8 +23,14 @@ def read_control(s3, bucket):
         return None
 
 
-def replay_busy(ecs, control, now):
-    if control:
+def start_replay(bucket):
+    s3 = boto3.client("s3")
+    ecs = boto3.client("ecs")
+    current = read_control(s3, bucket)
+
+    now = datetime.now(timezone.utc)
+    if current:
+        control = json.load(current["Body"])
         if control.get("task_arn"):
             result = ecs.describe_tasks(cluster=CLUSTER, tasks=[control["task_arn"]])
             missing = (not result["tasks"] and len(result["failures"]) == 1
@@ -33,24 +38,13 @@ def replay_busy(ecs, control, now):
                        and result["failures"][0].get("reason") == "MISSING")
             if missing:
                 if (now - datetime.fromisoformat(control["requested_at"])).total_seconds() < 900:
-                    return True
+                    return False
             elif result["failures"] or len(result["tasks"]) != 1:
                 raise RuntimeError(f"Unable to check previous replay task: {result['failures']}")
             elif result["tasks"][0]["lastStatus"] != "STOPPED":
-                return True
+                return False
         elif (now - datetime.fromisoformat(control["requested_at"])).total_seconds() < 900:
-            return True
-    return False
-
-
-def start_replay(bucket):
-    s3 = boto3.client("s3")
-    ecs = boto3.client("ecs")
-    current = read_control(s3, bucket)
-
-    now = datetime.now(timezone.utc)
-    if replay_busy(ecs, json.load(current["Body"]) if current else None, now):
-        return False
+            return False
 
     request_id = uuid.uuid4().hex
     control = {"request_id": request_id, "requested_at": now.isoformat()}
@@ -83,48 +77,6 @@ def start_replay(bucket):
     s3.put_object(Bucket=bucket, Key=CONTROL_KEY, Body=json.dumps(control).encode(),
                   ContentType="application/json", IfMatch=lease["ETag"])
     return started
-
-
-def clear_replay(bucket, run):
-    s3 = boto3.client("s3")
-    ecs = boto3.client("ecs")
-    current = read_control(s3, bucket)
-    old_control = current["Body"].read() if current else None
-    now = datetime.now(timezone.utc)
-    if replay_busy(ecs, json.loads(old_control) if old_control else None, now):
-        return False
-
-    lease_control = {"request_id": uuid.uuid4().hex, "requested_at": now.isoformat()}
-    condition = {"IfMatch": current["ETag"]} if current else {"IfNoneMatch": "*"}
-    try:
-        lease = s3.put_object(Bucket=bucket, Key=CONTROL_KEY, Body=json.dumps(lease_control).encode(),
-                              ContentType="application/json", **condition)
-    except ClientError as error:
-        if error.response["Error"]["Code"] in ("PreconditionFailed", "ConditionalRequestConflict", "412", "409"):
-            return False
-        raise
-
-    try:
-        for state in ("RUNNING", "PENDING"):
-            if ecs.list_tasks(cluster=CLUSTER, family=SERVICE, desiredStatus=state)["taskArns"]:
-                return False
-        status = s3.get_object(Bucket=bucket, Key=STATUS_KEY)
-        snapshot = json.load(status["Body"])
-        if snapshot.get("run") != run:
-            raise RuntimeError("The replay run changed; refresh the page before clearing.")
-        cleared = {
-            "run": run, "state": "stopped", "updated_at": datetime.now(timezone.utc).isoformat(),
-            "batches": [], "top": [], "totals": {"batches": 0, "tasks": 0, "flagged": 0},
-        }
-        s3.put_object(Bucket=bucket, Key=STATUS_KEY, Body=json.dumps(cleared).encode(),
-                      ContentType="application/json", IfMatch=status["ETag"])
-        return True
-    finally:
-        if old_control is None:
-            lease_control["requested_at"] = "1970-01-01T00:00:00+00:00"
-            old_control = json.dumps(lease_control).encode()
-        s3.put_object(Bucket=bucket, Key=CONTROL_KEY, Body=old_control,
-                      ContentType="application/json", IfMatch=lease["ETag"])
 
 
 def stop_replay(bucket):
