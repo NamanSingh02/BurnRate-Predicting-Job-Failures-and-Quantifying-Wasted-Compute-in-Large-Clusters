@@ -1,0 +1,110 @@
+name: Train model in AWS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: burnrate-aws-deploy
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      AWS_REGION: us-east-1
+      REPOSITORY_URI: ${{ vars.BURNRATE_ECR_URI }}
+      SERVICE_ARN: ${{ vars.BURNRATE_SERVICE_ARN }}
+      S3_BUCKET: ${{ vars.BURNRATE_S3_BUCKET }}
+      DEPLOY_ROLE_ARN: ${{ vars.BURNRATE_DEPLOY_ROLE_ARN }}
+      EXECUTION_ROLE_ARN: ${{ vars.BURNRATE_EXECUTION_ROLE_ARN }}
+      TRAINING_ROLE_ARN: ${{ vars.BURNRATE_TRAINING_ROLE_ARN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate configuration and archive tests
+        run: |
+          test -n "$REPOSITORY_URI"
+          test -n "$SERVICE_ARN"
+          test -n "$S3_BUCKET"
+          test -n "$DEPLOY_ROLE_ARN"
+          test -n "$EXECUTION_ROLE_ARN"
+          test -n "$TRAINING_ROLE_ARN"
+          python -m pip install boto3
+          python -m unittest discover -s tests -p 'test_*.py' -v
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.BURNRATE_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push training image
+        run: |
+          image="$REPOSITORY_URI:training-$GITHUB_SHA"
+          git archive --format=tar "$GITHUB_SHA" > source-snapshot.tar
+          docker build -f deploy/Dockerfile.training --build-arg "GIT_COMMIT=$GITHUB_SHA" -t "$image" .
+          docker push "$image"
+      - name: Run pipeline on AWS Fargate
+        id: training
+        run: |
+          set -euo pipefail
+          image="$REPOSITORY_URI:training-$GITHUB_SHA"
+          job="${GITHUB_RUN_ID}$(printf '%04d' "$GITHUB_RUN_ATTEMPT")"
+          key="runs/history/cloud-$job.zip"
+          container=$(jq -n --arg image "$image" --arg bucket "$S3_BUCKET" --arg job "$job" \
+            '[{name:"training",image:$image,essential:true,environment:[{name:"BURNRATE_S3_BUCKET",value:$bucket},{name:"BURNRATE_JOB_ID",value:$job}],logConfiguration:{logDriver:"awslogs",options:{"awslogs-group":"/burnrate/training","awslogs-region":"us-east-1","awslogs-stream-prefix":"training"}}}]')
+          definition=$(aws ecs register-task-definition --family burnrate-training --network-mode awsvpc \
+            --requires-compatibilities FARGATE --cpu 4096 --memory 16384 \
+            --execution-role-arn "$EXECUTION_ROLE_ARN" --task-role-arn "$TRAINING_ROLE_ARN" \
+            --container-definitions "$container" --query taskDefinition.taskDefinitionArn --output text)
+          service=$(aws ecs describe-express-gateway-service --service-arn "$SERVICE_ARN")
+          network=$(echo "$service" | jq -c '{awsvpcConfiguration:{subnets:.service.activeConfigurations[0].networkConfiguration.subnets,securityGroups:.service.activeConfigurations[0].networkConfiguration.securityGroups,assignPublicIp:"ENABLED"}}')
+          started=$(aws ecs run-task --cluster default --launch-type FARGATE --task-definition "$definition" --network-configuration "$network")
+          echo "$started" | jq -e '(.failures | length) == 0 and (.tasks | length) == 1' > /dev/null
+          task=$(echo "$started" | jq -r '.tasks[0].taskArn')
+          cleanup() {
+            if [ -n "${task:-}" ]; then
+              aws ecs stop-task --cluster default --task "$task" --reason "Training workflow ended" > /dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+          for attempt in $(seq 1 540); do
+            state=$(aws ecs describe-tasks --cluster default --tasks "$task")
+            echo "$state" | jq -e '(.failures | length) == 0 and (.tasks | length) == 1' > /dev/null
+            status=$(echo "$state" | jq -r '.tasks[0].lastStatus')
+            if [ "$status" = STOPPED ]; then
+              echo "$state" | jq '.tasks[0] | {stoppedReason,containers}'
+              echo "$state" | jq -e '.tasks[0].containers[] | select(.name == "training" and .exitCode == 0)' > /dev/null
+              task=""
+              echo "key=$key" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Training task: $status (logs: CloudWatch /burnrate/training)"
+            sleep 15
+          done
+          echo "::error::Training timed out."
+          exit 1
+      - name: Add run and imported history to the dashboard archive
+        run: python deploy/run_archives.py --bucket "$S3_BUCKET" --run-key "${{ steps.training.outputs.key }}"
+      - name: Refresh the dashboard
+        run: |
+          service=$(aws ecs describe-express-gateway-service --service-arn "$SERVICE_ARN")
+          image=$(echo "$service" | jq -er '.service.activeConfigurations[0].primaryContainer.image')
+          container=$(jq -n --arg image "$image" --arg bucket "$S3_BUCKET" --arg run "${{ steps.training.outputs.key }}" \
+            '{image:$image,containerPort:8501,environment:[{name:"BURNRATE_S3_BUCKET",value:$bucket},{name:"BURNRATE_S3_KEY",value:"runs/burnrate.zip"},{name:"BURNRATE_RESULTS_RUN",value:$run}]}')
+          aws ecs update-express-gateway-service --service-arn "$SERVICE_ARN" --primary-container "$container"
+          for attempt in $(seq 1 80); do
+            service=$(aws ecs describe-express-gateway-service --service-arn "$SERVICE_ARN")
+            if echo "$service" | jq -e --arg run "${{ steps.training.outputs.key }}" \
+              '.service.status.statusCode == "ACTIVE" and .service.targetConfiguration == null and
+               (.service.activeConfigurations | length) == 1 and
+               any(.service.activeConfigurations[0].primaryContainer.environment[]; .name == "BURNRATE_RESULTS_RUN" and .value == $run)' > /dev/null; then
+              echo "Dashboard refreshed with the new run."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Dashboard refresh did not complete; the run remains saved in S3."
+          exit 1
