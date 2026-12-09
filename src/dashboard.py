@@ -656,6 +656,9 @@ with tab4:
         if s.empty:
             st.info("Waiting for the first scored batch...")
             return
+        if "threshold" in s.columns and not s["threshold"].dropna().empty:
+            st.caption(f"Latest replay threshold: {float(s['threshold'].dropna().iloc[-1]):.3g}. "
+                       "This may differ from the saved cost-analysis threshold.")
         s["tasks"] = pd.to_numeric(s["tasks"])
         s["flagged"] = pd.to_numeric(s["flagged"])
         totals = snapshot.get("totals", {}) if cloud_bucket else {}
@@ -671,7 +674,8 @@ with tab4:
         c[1].metric("Tasks scored", f"{task_count:,}")
         c[2].metric("Tasks flagged", f"{flagged_count:,}", f"{flagged_count / task_count:.0%} of tasks")
         if cloud_bucket and totals:
-            st.caption("Totals include repeated replayed events; the chart shows the latest 50 batches.")
+            st.caption("Totals include repeated replayed events and may include earlier thresholds; "
+                       "the chart shows the latest 50 batches.")
         else:
             st.caption("Counts cover the available replay batches.")
         st.bar_chart(s.set_index("batch")[["flagged"]], color="#f87171")

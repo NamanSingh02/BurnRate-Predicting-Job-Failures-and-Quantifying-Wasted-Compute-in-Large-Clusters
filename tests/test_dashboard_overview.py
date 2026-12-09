@@ -113,6 +113,14 @@ class DashboardOverviewTests(unittest.TestCase):
         self.assertTrue(any(item.label == "Labeled tasks" and item.value == "2" for item in app.metric))
         self.assertEqual(len(app.dataframe), 1)
 
+    def test_local_replay_shows_the_threshold_used_for_scoring(self):
+        self.make_run("local_replay", predictions=True)
+        pd.DataFrame({"batch": [0], "tasks": [500], "flagged": [160],
+                      "threshold": [0.12]}).to_csv(Path("runs") / "local_replay" / "stream_log.csv", index=False)
+        app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("Latest replay threshold: 0.12" in c.value for c in app.caption))
+
     def test_pipeline_shows_bounded_samples_and_matching_events(self):
         self.make_run("pipeline_samples", predictions=True)
         run = Path("runs") / "pipeline_samples"

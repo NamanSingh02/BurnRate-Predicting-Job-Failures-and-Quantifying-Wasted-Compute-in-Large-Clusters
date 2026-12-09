@@ -24,6 +24,7 @@ BUCKET = os.environ["BURNRATE_S3_BUCKET"]
 STATUS_KEY = "live/status.json"
 EVENTS = ROOT / "data" / "raw" / "real" / "task_events"
 BASE = "https://storage.googleapis.com/clusterdata-2011-2"
+REPLAY_THRESHOLD = "0.17"
 
 
 class ReplayStopped(Exception):
@@ -102,7 +103,7 @@ def replay_cycle(progress):
         checkpoint = Path(temp) / "checkpoint"
         scorer = subprocess.Popen([
             "python", "-u", "stream/stream_score.py", "--run", RUN,
-            "--input", str(input_dir), "--checkpoint", str(checkpoint),
+            "--input", str(input_dir), "--checkpoint", str(checkpoint), "--threshold", REPLAY_THRESHOLD,
         ], start_new_session=True)
         replay = None
         try:

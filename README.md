@@ -414,10 +414,12 @@ the GitHub OIDC provider before removing its stack.
 This **replays real events from the trace** as if they were arriving live. It isn't live Google data.
 On AWS, select the configured run in the sidebar and open **Live stream**. **Update replay**
 starts a shared Spark task that repeatedly replays 3,000 test-window submissions in batches.
+The cloud replay flags tasks at a 0.17 risk threshold; this does not change the saved cost analysis.
 It continues until **Stop replay** is clicked, including when the page is closed. The public
 dashboard permits anyone with its link to start or stop it, and only one replay can run at a time.
 Compute and data-transfer charges apply for the entire time the task runs; the dashboard, S3 storage and requests
-incur their own charges. Totals include repeated events and remain available in S3 across navigation
+incur their own charges. Totals include repeated events and may include batches scored at older
+thresholds; they remain available in S3 across navigation
 and task restarts; the chart shows the latest 50 batches. The latest nonempty replay sample is
 also saved per run under `live/runs/<run>.json` for the Pipeline tab.
 
@@ -435,6 +437,8 @@ python stream/replay.py --events "data/raw/real/task_events/*.csv.gz"
 Terminal 1 prints each batch, with how many tasks were flagged and the riskiest ones. The dashboard's
 **Live stream** tab shows the same thing as charts. Both scripts use the **newest run** unless you add
 `--run <run folder name>`. Stop with **Ctrl + C**.
+The scorer uses the run's saved threshold by default; pass `--threshold 0.12` to explore a
+different replay threshold without changing the saved cost analysis.
 
 ---
 

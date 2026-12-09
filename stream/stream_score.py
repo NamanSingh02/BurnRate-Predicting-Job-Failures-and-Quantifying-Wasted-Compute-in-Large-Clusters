@@ -16,6 +16,25 @@ from common import EVENT_DDL, EVENT_SCHEMA, get_spark, latest_run, run_paths
 from features import add_submit_features
 
 
+def threshold_value(value):
+    try:
+        threshold = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("threshold must be a number between 0 and 1") from error
+    if not 0 <= threshold <= 1:
+        raise argparse.ArgumentTypeError("threshold must be a number between 0 and 1")
+    return threshold
+
+
+def stream_threshold(cost_summary, override):
+    if override is not None:
+        return override
+    if not os.path.exists(cost_summary):
+        return 0.5
+    with open(cost_summary, encoding="utf-8") as file:
+        return json.load(file)["best_threshold"]
+
+
 def main(a):
     run = a.run or latest_run()
     P = run_paths(run)
@@ -25,7 +44,7 @@ def main(a):
     # Runs from issue 7 on have an isotonic calibrator, and their threshold is on the calibrated scale.
     calibrator = IsotonicRegressionModel.load(P["calibrator"]) if os.path.exists(P["calibrator"]) else None
     rates = spark.read.parquet(P["rates"])
-    thr = json.load(open(P["cost_summary"]))["best_threshold"] if os.path.exists(P["cost_summary"]) else 0.5
+    thr = stream_threshold(P["cost_summary"], a.threshold)
     glob = rates.agg(F.avg("user_fail_rate")).first()[0]
 
     if a.kafka:
@@ -56,7 +75,8 @@ def main(a):
         if pdf.empty:
             return
         row = {"batch": bid, "tasks": len(pdf), "flagged": int(pdf.flag.sum()),
-               "flag_pct": round(100 * pdf.flag.mean(), 1), "max_risk": round(pdf.risk.max(), 3)}
+               "flag_pct": round(100 * pdf.flag.mean(), 1), "max_risk": round(pdf.risk.max(), 3),
+               "threshold": thr}
         pd.DataFrame([row]).to_csv(log, mode="a", header=not os.path.exists(log), index=False)
         print(f"\n=== batch {bid}: {row['tasks']} tasks, {row['flagged']} flagged ({row['flag_pct']}%) at threshold {thr:.2f}")
         top = pdf.sort_values("risk", ascending=False).head(10)
@@ -81,5 +101,7 @@ if __name__ == "__main__":
     ap.add_argument("--checkpoint", default="checkpoints")
     ap.add_argument("--kafka", default=None)
     ap.add_argument("--topic", default="task_submits")
+    ap.add_argument("--threshold", type=threshold_value, default=None,
+                    help="override the saved run's flagging threshold (0 to 1)")
     ap.add_argument("--seconds", type=int, default=0, help="stop after N seconds (0 = run until Ctrl-C)")
     main(ap.parse_args())

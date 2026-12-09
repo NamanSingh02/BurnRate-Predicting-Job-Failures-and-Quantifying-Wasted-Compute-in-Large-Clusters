@@ -53,7 +53,7 @@ class CloudStreamTests(unittest.TestCase):
         replay.poll.return_value = 0
         with tempfile.TemporaryDirectory() as temp, \
              mock.patch.object(cloud_stream, "ROOT", Path(temp)), \
-             mock.patch.object(cloud_stream.subprocess, "Popen", side_effect=[scorer, replay]), \
+             mock.patch.object(cloud_stream.subprocess, "Popen", side_effect=[scorer, replay]) as popen, \
              mock.patch.object(cloud_stream, "read_complete_csv",
                                side_effect=[[], [{"batch": "0", "tasks": "3000", "flagged": "12"}], []]), \
              mock.patch.object(cloud_stream, "publish") as publish, \
@@ -64,6 +64,8 @@ class CloudStreamTests(unittest.TestCase):
             cloud_stream.replay_cycle(progress)
         self.assertEqual(progress["totals"], {"batches": 2, "tasks": 3500, "flagged": 15})
         self.assertEqual([row["batch"] for row in progress["batches"]], [1, 2])
+        command = popen.call_args_list[0].args[0]
+        self.assertEqual(command[command.index("--threshold") + 1], "0.17")
         publish.assert_called_once_with("running", **progress)
 
     def test_restores_progress_and_bounds_recent_batches(self):
