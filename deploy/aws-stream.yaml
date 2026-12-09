@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Continuously replay one saved run for the public BurnRate dashboard.
+Description: Run bounded on-demand replays for the public BurnRate dashboard.
 Parameters:
   ImageUri:
     Type: String
@@ -8,6 +8,10 @@ Parameters:
   RunId:
     Type: String
   ExecutionRoleArn:
+    Type: String
+  DashboardTaskRoleName:
+    Type: String
+  GitHubDeployRoleName:
     Type: String
   Subnets:
     Type: List<AWS::EC2::Subnet::Id>
@@ -37,11 +41,58 @@ Resources:
                   - s3:GetObject
                   - s3:PutObject
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/live/status.json'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}'
   StreamLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: /burnrate/stream
       RetentionInDays: 14
+  ReplayControlPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: StartBurnRateReplay
+      Roles:
+        - !Ref DashboardTaskRoleName
+        - !Ref GitHubDeployRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}/live/control.json'
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${RunBucket}'
+          - Effect: Allow
+            Action: ecs:DescribeServices
+            Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/default/burnrate-stream'
+          - Effect: Allow
+            Action: ecs:DescribeTasks
+            Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/default/*'
+          - Effect: Allow
+            Action: ecs:ListTasks
+            Resource: '*'
+            Condition:
+              ArnEquals:
+                ecs:cluster: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/default'
+          - Effect: Allow
+            Action: ecs:RunTask
+            Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/burnrate-stream:*'
+            Condition:
+              ArnEquals:
+                ecs:cluster: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/default'
+          - Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !Ref ExecutionRoleArn
+              - !GetAtt StreamRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: ecs-tasks.amazonaws.com
   StreamTask:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -75,7 +126,7 @@ Resources:
       ServiceName: burnrate-stream
       Cluster: default
       LaunchType: FARGATE
-      DesiredCount: 1
+      DesiredCount: 0
       DeploymentConfiguration:
         MaximumPercent: 100
         MinimumHealthyPercent: 0

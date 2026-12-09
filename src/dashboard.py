@@ -273,29 +273,47 @@ with tab4:
     def live():
         if cloud_bucket:
             import boto3
-            from botocore.exceptions import ClientError
+            from botocore.exceptions import BotoCoreError, ClientError
+            from cloud_stream_control import start_replay
             try:
                 obj = boto3.client("s3").get_object(Bucket=cloud_bucket, Key="live/status.json")
             except ClientError as error:
                 if error.response["Error"]["Code"] in ("NoSuchKey", "404"):
-                    st.info("The cloud replay has not published a status yet.")
+                    snapshot = None
+                else:
+                    st.error(f"Cannot read cloud replay status: {error}")
                     return
-                st.error(f"Cannot read cloud replay status: {error}")
-                return
-            snapshot = json.load(obj["Body"])
-            if snapshot["run"] != run:
+            else:
+                snapshot = json.load(obj["Body"])
+            if snapshot and snapshot["run"] != run:
                 st.info(f"The cloud replay uses run {snapshot['run']}. Select it in the sidebar.")
+                return
+            st.caption("The last results stay here. Updating starts a temporary AWS task.")
+            if st.button("Update replay", key="update_cloud_replay"):
+                try:
+                    started = start_replay(cloud_bucket)
+                except (BotoCoreError, ClientError, RuntimeError) as error:
+                    st.error(f"Could not start the cloud replay: {error}")
+                else:
+                    if started:
+                        st.success("Replay requested. Results will update as batches are scored.")
+                    else:
+                        st.info("A replay is already running or a request is awaiting verification.")
+            if snapshot is None:
+                st.info("The cloud replay has not published a status yet.")
                 return
             updated = datetime.fromisoformat(snapshot["updated_at"])
             age = (datetime.now(timezone.utc) - updated).total_seconds()
             if snapshot["state"] == "failed":
                 st.error(f"Cloud replay failed: {snapshot.get('error', 'unknown error')}")
-            elif age > 90:
+            elif snapshot["state"] in ("running", "starting") and age > 90:
                 st.warning(f"Cloud replay status is stale (last updated {int(age)} seconds ago).")
             elif snapshot["state"] == "starting":
                 st.info("Cloud replay is starting; previous results remain visible.")
+            elif snapshot["state"] == "completed":
+                st.caption("Replay completed. Results remain available until the next update.")
             else:
-                st.caption("Cloud replay runs automatically and repeats the test-window events.")
+                st.caption("Cloud replay is scoring the test-window events.")
             s = pd.DataFrame(snapshot.get("batches", []))
             top = pd.DataFrame(snapshot.get("top", []))
         else:

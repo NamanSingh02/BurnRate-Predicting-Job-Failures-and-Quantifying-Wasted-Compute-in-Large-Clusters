@@ -362,9 +362,10 @@ These are resource identifiers, not AWS keys. The role trusts only this reposito
 anyone who can push there can trigger deployments. The ignored local `.env` contains these
 non-secret values for this deployment; it is not read by GitHub Actions. Never put access keys in it.
 On each push, the workflow builds a new image and updates the service. Check the Actions run for
-success. It also builds the streaming image and refreshes the existing `burnrate-stream` service;
-create that service with `deploy/aws-stream.yaml` before running the workflow. The stream stack
-requires the image URI, bucket, run ID, execution role, subnets and security groups. The AWS
+success. It also builds the streaming image and starts one replay after deployment;
+create the `burnrate-stream` configuration with `deploy/aws-stream.yaml` before running the workflow.
+The stream stack requires the image URI, bucket, run ID, execution and control roles, subnets and
+security groups. The AWS
 templates create the initial service; the workflow updates its image directly, so
 subsequent CloudFormation updates must use the current image URI to avoid rolling it back.
 Uploading a replacement ZIP to `runs/burnrate.zip` does not itself restart the service; run the
@@ -394,7 +395,7 @@ After the demo, delete the service stack to stop the service and load-balancer c
 aws cloudformation delete-stack --stack-name burnrate-demo-service --region us-east-1
 aws cloudformation wait stack-delete-complete --stack-name burnrate-demo-service --region us-east-1
 ```
-Also disable both GitHub workflows and delete the `burnrate-demo-stream` stack to stop its charges.
+Also disable both GitHub workflows and delete the `burnrate-demo-stream` stack when no replay is running.
 Delete the `burnrate-demo-training` stack when no training
 tasks are running. The S3 bucket, ECR images, and GitHub role remain and may incur
 storage charges; remove them separately when no longer needed. Check whether other projects use
@@ -402,19 +403,13 @@ the GitHub OIDC provider before removing its stack.
 
 ### Live streaming demo
 This **replays real events from the trace** as if they were arriving live. It isn't live Google data.
-On AWS, `deploy/aws-stream.yaml` runs one continuously repeating Spark replay for its configured
-run; the dashboard reads its latest snapshot from private S3. Select that run in the sidebar.
-Each cycle replays 3,000 test-window submissions. Totals include repeated events and remain available
-across navigation and service restarts; the chart shows the latest 50 batches. The ECS
-service and S3 requests incur charges continuously, even when nobody is viewing the dashboard.
-The stream starts automatically; viewers do not need to click a button.
-
-To stop the AWS replay without stopping the dashboard:
-```powershell
-aws ecs update-service --cluster default --service burnrate-stream --desired-count 0 --region us-east-1
-```
-The dashboard then reports stale status. A later CloudFormation update can restore the service's
-desired count to one; to remove it permanently, delete the `burnrate-demo-stream` stack.
+On AWS, one temporary Spark task automatically replays 3,000 test-window submissions after each
+dashboard deployment, then stops. Select the configured run in the sidebar and open **Live stream**
+to see its results. Use **Update replay** to start another task; the public dashboard permits anyone
+with its link to do this. Only one replay can run at a time, and each task has a ten-minute time limit.
+Compute and data-transfer charges apply while a task runs; the dashboard, S3 storage and requests
+incur their own charges. Totals include repeated events and remain available in S3 across navigation
+and task restarts; the chart shows the latest 50 batches.
 
 For the local demo:
 Open **two** Terminal windows, both in the project folder with `source .venv/bin/activate` done.
